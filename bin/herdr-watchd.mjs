@@ -1,0 +1,781 @@
+#!/usr/bin/env node
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHcClient } from '../src/hc-client.mjs';
+import { createWatchStore } from '../src/watch-store.mjs';
+import { createWatermarkStore, hashText, isProcessAlive } from '../src/watermark-store.mjs';
+import { loadConfig, resolveProjectByCwd, findRouteForTarget } from '../src/config.mjs';
+import {
+  extractNewReply,
+  extractLatestTurnReply,
+  extractDeltaAfterDelivered,
+  hasActiveForegroundSpinner,
+  isForegroundPromptIdle,
+} from '../src/reply-extractor.mjs';
+import { readClaudeTurnReply } from '../src/claude-transcript.mjs';
+import { extractRichUiDirectives } from '../src/ui-cards.mjs';
+import { extractAttachmentDirectives } from '../src/attachments.mjs';
+import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
+import { buildBlockedDialogPayload } from '../src/blocked-dialog.mjs';
+import { runChiefNotify, resolveWebhookEntry, DEFAULT_WEBHOOKS_PATH } from './chief-notify.mjs';
+import { runChiefThread } from './chief-thread.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const LOG_FILE = resolve(__dirname, '../logs/watchd.log');
+const MAX_TICKET_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_LIVE_LEASE_MS = 15 * 60 * 1000; // 15 minutes
+const POLL_INTERVAL_MS = 4000;
+const AUTO_ATTACH_GRACE_MS = 10000; // Wait 10s so explicit `chief-thread open --from ...` wins first
+
+function log(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}\n`;
+  try {
+    mkdirSync(dirname(LOG_FILE), { recursive: true });
+    appendFileSync(LOG_FILE, line, 'utf8');
+  } catch {
+    // Ignore log write failure
+  }
+}
+
+function formatNotifyBody(rawDelta, { target, turn, isFinal }) {
+  const { cleanedText: afterAttach, paths } = extractAttachmentDirectives(rawDelta || '');
+  const { cleanedText: bodyText, cardSpecs, cardFilePaths, htmlItems } = extractRichUiDirectives(afterAttach);
+  const hasCard = cardSpecs.length > 0 || cardFilePaths.length > 0;
+  const attachmentCount = paths.length + htmlItems.length;
+  const hasRichPayload = hasCard || attachmentCount > 0;
+  const hints = [];
+  if (hasCard) {
+    hints.push('本轮末尾包含选择卡片，发 `!last` 可立即渲染为原生点选卡片');
+  }
+  if (attachmentCount > 0) {
+    hints.push(`含 ${attachmentCount} 份本地附件/HTML 预览，发 \`!last\` 可直接上传展示`);
+  }
+  const suffix = hints.length > 0 ? `\n\n（${hints.join('；')}。）` : '';
+  const core = (
+    bodyText ||
+    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}）${hasRichPayload ? '' : '，发 `!last` 查看完整输出'}。` : '')
+  ).slice(0, 3500);
+  const fallbackCore = (
+    bodyText ||
+    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}），发 \`!last\` 查看完整输出。` : '')
+  ).slice(0, 3500);
+  return {
+    coreText: core,
+    text: fallbackCore ? `${fallbackCore}${suffix}` : '',
+    hasCard,
+    attachmentCount,
+    hasRichPayload,
+    paths,
+    htmlItems,
+    cardSpecs,
+    cardFilePaths,
+  };
+}
+
+/**
+ * Stage a local rich-delivery manifest (attachments + HTML + KYLON_CARD) and trigger
+ * the silent external-agent Coding Chief webhook (`richUrl`) so files and native cards
+ * land straight in the session Thread with zero LLM tokens and no `!last` required.
+ */
+export async function triggerRichAsyncDelivery({
+  target,
+  roomId = '',
+  threadRootId = '',
+  title = '',
+  text = '',
+  urgent = false,
+  attachmentPaths = [],
+  htmlItems = [],
+  cardSpecs = [],
+  cardFilePaths = [],
+  webhooksPath = process.env.HERDR_WEBHOOKS_CONFIG || DEFAULT_WEBHOOKS_PATH,
+  routesPath = process.env.HERDR_ACP_CONFIG,
+  asyncDeliveryStore = createAsyncDeliveryStore(),
+  fetchImpl = fetch,
+  logger = log,
+} = {}) {
+  let resolved;
+  try {
+    resolved = await resolveWebhookEntry(target || roomId, { webhooksPath, routesPath });
+  } catch (err) {
+    return { delivered: false, reason: err.message };
+  }
+  const richUrl = resolved?.entry?.richUrl;
+  if (!richUrl) {
+    return { delivered: false, reason: 'no_rich_url' };
+  }
+
+  const finalRoomId = roomId || resolved.entry.roomId || '';
+  const finalThreadRootId = threadRootId || resolved.inferredThreadRootId || '';
+
+  const { eventId, nonce } = await asyncDeliveryStore.stage({
+    target,
+    roomId: finalRoomId,
+    threadRootId: finalThreadRootId,
+    title,
+    text,
+    urgent,
+    attachmentPaths,
+    htmlItems,
+    cardSpecs,
+    cardFilePaths,
+  });
+
+  try {
+    const resp = await fetchImpl(richUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': eventId,
+      },
+      body: JSON.stringify({
+        kind: 'herdr_async_deliver',
+        eventId,
+        nonce,
+        target,
+        threadRootId: finalThreadRootId,
+      }),
+    });
+    const respText = await resp.text().catch(() => '');
+    if (!resp.ok) {
+      logger(`rich async webhook failed (${resp.status}) target=${target} eventId=${eventId}: ${respText.slice(0, 180)}`);
+      return { delivered: false, reason: `http_${resp.status}` };
+    }
+    return { delivered: true, eventId };
+  } catch (err) {
+    logger(`rich async webhook error target=${target} eventId=${eventId}: ${err.message}`);
+    return { delivered: false, reason: err.message };
+  }
+}
+
+async function deliverUpdate({
+  formatted,
+  target,
+  roomId = '',
+  threadRootId = '',
+  title,
+  urgent = false,
+  notifyRunner,
+  richDeliverer,
+  logger = log,
+}) {
+  if (formatted.hasRichPayload && typeof richDeliverer === 'function') {
+    const richRes = await richDeliverer({
+      target,
+      roomId,
+      threadRootId,
+      title,
+      text: formatted.coreText,
+      urgent,
+      attachmentPaths: formatted.paths,
+      htmlItems: formatted.htmlItems,
+      cardSpecs: formatted.cardSpecs,
+      cardFilePaths: formatted.cardFilePaths,
+      logger,
+    });
+    if (richRes?.delivered) {
+      return { mode: 'rich', eventId: richRes.eventId };
+    }
+  }
+
+  const args = [target, formatted.text, '--title', title, '--internal-watchd'];
+  if (urgent) args.push('--urgent');
+  if (threadRootId) args.push('--thread', threadRootId);
+  await notifyRunner(args);
+  return { mode: 'plain' };
+}
+
+/**
+ * Process one explicit watch ticket tick (written on early-reply handoff or 540s timeout).
+ */
+export async function processWatchTicket(
+  ticket,
+  {
+    watchStore,
+    watermarkStore = null,
+    stabilityMap,
+    hcClientFactory = createHcClient,
+    notifyRunner = runChiefNotify,
+    richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
+    logger = log,
+    nowMs = Date.now(),
+  }
+) {
+  if (!ticket?.target) return { action: 'skip' };
+
+  const createdMs = ticket.createdAt ? Date.parse(ticket.createdAt) : nowMs;
+  if (Number.isFinite(createdMs) && nowMs - createdMs > MAX_TICKET_AGE_MS) {
+    await watchStore.clear(ticket.target);
+    stabilityMap.delete(ticket.target);
+    logger(`expired watch ticket target=${ticket.target}`);
+    return { action: 'expired' };
+  }
+
+  const hc = hcClientFactory(ticket.hcBin || process.env.HERDR_HC_BIN || 'hc');
+  let info;
+  try {
+    info = await hc.get(ticket.target);
+  } catch (err) {
+    await watchStore.clear(ticket.target);
+    stabilityMap.delete(ticket.target);
+    logger(`cleared watch ticket for missing target=${ticket.target}: ${err.message}`);
+    return { action: 'missing' };
+  }
+
+  if (info.state !== 'live') {
+    await watchStore.clear(ticket.target);
+    stabilityMap.delete(ticket.target);
+    logger(`cleared watch ticket for non-live target=${ticket.target} state=${info.state}`);
+    return { action: 'not_live' };
+  }
+
+  const statusState = info.status?.state || 'idle';
+  const snap = await hc.read(ticket.target, Number(ticket.readHistoryLines) || 200);
+  const screenText = snap?.text || '';
+
+  // If the watched session hit an interactive confirmation/permission dialog, notify immediately
+  // with a 1-tap approval card (once per dialog) and keep watching until it finishes!
+  if (statusState === 'blocked') {
+    stabilityMap.delete(ticket.target);
+    const blockedKey = Number(info.status_ms) || 1;
+    const wm = await watermarkStore?.read(ticket.target).catch(() => null);
+    if (wm?.lastBlockedStatusMs !== blockedKey) {
+      const payload = buildBlockedDialogPayload({ target: ticket.target, info, screenText, hadIncomingMessage: false });
+      const formatted = {
+        coreText: payload.text,
+        text: `${payload.text}\n\n（也可直接回复 \`!keys enter\` 放行、\`!keys down enter\` 拒绝或 \`!keys esc\` 取消。）`,
+        hasCard: true,
+        attachmentCount: 0,
+        hasRichPayload: true,
+        paths: [],
+        htmlItems: [],
+        cardSpecs: [payload.cardSpec],
+        cardFilePaths: [],
+      };
+      const delivery = await deliverUpdate({
+        formatted,
+        target: ticket.target,
+        roomId: ticket.roomId || '',
+        threadRootId: ticket.threadRootId || '',
+        title: '等待终端确认弹窗',
+        urgent: true,
+        notifyRunner,
+        richDeliverer,
+        logger,
+      });
+      await watermarkStore?.write(ticket.target, { lastBlockedStatusMs: blockedKey }).catch(() => {});
+      logger(`delivered blocked-dialog card target=${ticket.target} mode=${delivery.mode} thread=${ticket.threadRootId || 'inferred'}`);
+      return { action: 'blocked_notified', mode: delivery.mode };
+    }
+    return { action: 'waiting_blocked' };
+  }
+  let claudeReply = await readClaudeTurnReply(info, { sentText: ticket.sentText || '' }).catch(() => '');
+  if (!claudeReply && statusState !== 'working') {
+    // Fallback on finished Claude Code turns if prompt was wrapped/normalized differently
+    claudeReply = await readClaudeTurnReply(info).catch(() => '');
+  }
+  const fullReply =
+    claudeReply ||
+    extractNewReply({
+      beforeText: ticket.beforeText || '',
+      afterText: screenText,
+      sentText: ticket.sentText || '',
+      beforeStatusMsg: statusState === 'working' ? '' : (ticket.beforeStatusMsg || ''),
+      afterStatusMsg: statusState === 'working' ? '' : (info.status?.msg || ''),
+    });
+  const delta = extractDeltaAfterDelivered(fullReply, ticket.lastDeliveredText || '');
+
+  // Final completion: status is no longer working
+  if (statusState !== 'working') {
+    stabilityMap.delete(ticket.target);
+    const fresh = await watchStore.read(ticket.target);
+    if (!fresh || fresh.createdAt !== ticket.createdAt) {
+      return { action: 'superseded' };
+    }
+
+    if (delta || !ticket.lastDeliveredText) {
+      const formatted = formatNotifyBody(delta, { target: ticket.target, turn: info.turn, isFinal: true });
+      if (formatted.text || formatted.hasRichPayload) {
+        const delivery = await deliverUpdate({
+          formatted,
+          target: ticket.target,
+          roomId: ticket.roomId || '',
+          threadRootId: ticket.threadRootId || '',
+          title: '后台执行已完成',
+          urgent: true,
+          notifyRunner,
+          richDeliverer,
+          logger,
+        });
+        logger(
+          `delivered final background update target=${ticket.target} mode=${delivery.mode} thread=${ticket.threadRootId || 'inferred'} hasCard=${formatted.hasCard} attachments=${formatted.attachmentCount} chars=${formatted.coreText.length}`
+        );
+      }
+    }
+    await watermarkStore
+      ?.markDelivered(ticket.target, {
+        turn: info.turn,
+        statusMs: info.status_ms,
+        screenText,
+        deliveredReply: fullReply || extractLatestTurnReply(screenText, info.status?.msg || ''),
+      })
+      .catch(() => {});
+    await watchStore.clear(ticket.target);
+    return { action: 'final_delivered', hadDelta: Boolean(delta) };
+  }
+
+  // Still working: check for settled intermediate progress update while foreground spinner is idle
+  const spinnerActive = hasActiveForegroundSpinner(screenText);
+  if (!spinnerActive && delta && delta.length >= 6) {
+    const prev = stabilityMap.get(ticket.target);
+    const nextTicks = prev && prev.delta === delta ? prev.ticks + 1 : 1;
+    stabilityMap.set(ticket.target, { delta, ticks: nextTicks });
+
+    const formatted = formatNotifyBody(delta, { target: ticket.target, turn: info.turn, isFinal: false });
+    const requiredTicks = formatted.hasCard ? 2 : 3;
+    if (nextTicks >= requiredTicks && formatted.text) {
+      const fresh = await watchStore.read(ticket.target);
+      if (!fresh || fresh.createdAt !== ticket.createdAt) {
+        stabilityMap.delete(ticket.target);
+        return { action: 'superseded' };
+      }
+
+      const delivery = await deliverUpdate({
+        formatted,
+        target: ticket.target,
+        roomId: ticket.roomId || '',
+        threadRootId: ticket.threadRootId || '',
+        title: formatted.hasCard ? '有待确认项' : '后台阶段进展',
+        urgent: formatted.hasCard,
+        notifyRunner,
+        richDeliverer,
+        logger,
+      });
+      await watchStore.write(ticket.target, {
+        ...fresh,
+        lastDeliveredText: fullReply,
+      });
+      await watermarkStore
+        ?.markDelivered(ticket.target, {
+          turn: info.turn,
+          statusMs: info.status_ms,
+          screenText,
+          deliveredReply: fullReply,
+        })
+        .catch(() => {});
+      stabilityMap.delete(ticket.target);
+      logger(
+        `delivered intermediate update target=${ticket.target} mode=${delivery.mode} thread=${ticket.threadRootId || 'inferred'} hasCard=${formatted.hasCard} attachments=${formatted.attachmentCount} chars=${formatted.coreText.length}`
+      );
+      return { action: 'progress_delivered', hasCard: formatted.hasCard, mode: delivery.mode };
+    }
+    return { action: 'stabilizing', ticks: nextTicks };
+  }
+
+  stabilityMap.delete(ticket.target);
+  return { action: 'waiting', spinnerActive };
+}
+
+/**
+ * Always-on programmatic async-wakeup tracker for every active bound Session Thread.
+ * Catches unsolicited wakeups (e.g. `schedule` timers, external notifications, background
+ * subagents, or crashed/timed-out ACP turns) WITHOUT relying on the agent remembering
+ * to run `chief-notify`.
+ */
+export async function scanBoundSessionsForAsyncWakeups({
+  config,
+  activeTicketTargets = new Set(),
+  watermarkStore,
+  asyncStabilityMap,
+  hcClientFactory = createHcClient,
+  notifyRunner = runChiefNotify,
+  richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
+  processAliveFn = isProcessAlive,
+  logger = log,
+  nowMs = Date.now(),
+}) {
+  const projectRoomIds = new Set((config?.projects || []).map((p) => p?.roomId).filter(Boolean));
+  const boundRoutes = (config?.routes || []).filter(
+    (r) =>
+      r?.target &&
+      r?.match?.threadRootId &&
+      !r?.handedOverTo &&
+      (projectRoomIds.size === 0 || projectRoomIds.has(r.match.roomId))
+  );
+  if (boundRoutes.length === 0) return [];
+
+  const hc = hcClientFactory(config.hcBin || process.env.HERDR_HC_BIN || 'hc');
+  const results = [];
+
+  for (const route of boundRoutes) {
+    const target = route.target;
+    if (activeTicketTargets.has(target)) continue;
+
+    let info;
+    try {
+      info = await hc.get(target);
+    } catch {
+      continue;
+    }
+    if (info?.state !== 'live') continue;
+
+    let wm = await watermarkStore.read(target);
+
+    // First-time baseline seed: capture current turn/reply without replaying historical turns
+    if (!wm) {
+      let screenText = '';
+      try {
+        const snap = await hc.read(target, Number(config.readHistoryLines) || 200);
+        screenText = snap?.text || '';
+      } catch {
+        screenText = '';
+      }
+      const claudeReply = await readClaudeTurnReply(info).catch(() => '');
+      const latestReply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+      await watermarkStore.markDelivered(target, {
+        turn: info.turn,
+        statusMs: info.status_ms,
+        screenText,
+        deliveredReply: latestReply,
+      });
+      logger(`seeded async watermark target=${target} turn=${info.turn ?? '?'}`);
+      results.push({ target, action: 'seeded' });
+      continue;
+    }
+
+    // Respect live ACP turn lease while the router process is alive and within ceiling
+    if (wm.inLiveAcpTurn) {
+      const leaseAge = wm.liveStartedAtMs ? nowMs - wm.liveStartedAtMs : 0;
+      if (processAliveFn(wm.acpPid) && leaseAge < MAX_LIVE_LEASE_MS) {
+        continue;
+      }
+      // Router process died mid-turn (e.g. provider_timeout): recover automatically!
+      logger(`recovering orphaned live turn lease target=${target} deadPid=${wm.acpPid}`);
+      wm = await watermarkStore.clearLiveLease(target);
+    }
+
+    const statusState = info.status?.state || 'idle';
+
+    // Proactive blocked-dialog alert: immediately push a 1-tap approval card once per dialog
+    if (statusState === 'blocked') {
+      const blockedKey = Number(info.status_ms) || 1;
+      if (wm.lastBlockedStatusMs !== blockedKey) {
+        let blockedScreen = '';
+        try {
+          const snap = await hc.read(target, 35);
+          blockedScreen = snap?.text || '';
+        } catch {
+          blockedScreen = '';
+        }
+        const payload = buildBlockedDialogPayload({ target, info, screenText: blockedScreen, hadIncomingMessage: false });
+        const formatted = {
+          coreText: payload.text,
+          text: `${payload.text}\n\n（也可直接回复 \`!keys enter\` 放行、\`!keys down enter\` 拒绝或 \`!keys esc\` 取消。）`,
+          hasCard: true,
+          attachmentCount: 0,
+          hasRichPayload: true,
+          paths: [],
+          htmlItems: [],
+          cardSpecs: [payload.cardSpec],
+          cardFilePaths: [],
+        };
+        const delivery = await deliverUpdate({
+          formatted,
+          target,
+          roomId: route.match.roomId || '',
+          threadRootId: route.match.threadRootId,
+          title: '等待终端确认弹窗',
+          urgent: true,
+          notifyRunner,
+          richDeliverer,
+          logger,
+        });
+        await watermarkStore.write(target, { lastBlockedStatusMs: blockedKey });
+        logger(`pushed blocked-dialog approval card target=${target} mode=${delivery.mode} thread=${route.match.threadRootId}`);
+        results.push({ target, action: 'blocked_notified', mode: delivery.mode });
+      }
+      asyncStabilityMap.delete(target);
+      continue;
+    }
+
+    const turnAdvanced =
+      typeof info.turn === 'number' &&
+      typeof wm.lastDeliveredTurn === 'number' &&
+      info.turn > wm.lastDeliveredTurn;
+    const statusMsAdvanced =
+      typeof info.status_ms === 'number' &&
+      typeof wm.lastDeliveredStatusMs === 'number' &&
+      info.status_ms > wm.lastDeliveredStatusMs;
+
+    if (!turnAdvanced && !statusMsAdvanced) {
+      continue;
+    }
+
+    let snap;
+    try {
+      snap = await hc.read(target, Number(config.readHistoryLines) || 200);
+    } catch {
+      continue;
+    }
+    const screenText = snap?.text || '';
+
+    // If still working in foreground, wait for it to finish or return to idle prompt
+    if (statusState === 'working' && !isForegroundPromptIdle(screenText)) {
+      asyncStabilityMap.delete(target);
+      continue;
+    }
+
+    const claudeReply = await readClaudeTurnReply(info).catch(() => '');
+    const latestReply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+    const latestHash = hashText(latestReply);
+    if (!latestReply || latestHash === wm.lastDeliveredReplyHash) {
+      // No new prose yet (e.g. silent status update): advance watermark if idle so we don't re-read endlessly
+      if (statusState !== 'working') {
+        await watermarkStore.markDelivered(target, {
+          turn: info.turn,
+          statusMs: info.status_ms,
+          screenText,
+          deliveredReply: wm.lastDeliveredReply || '',
+        });
+      }
+      asyncStabilityMap.delete(target);
+      continue;
+    }
+
+    const delta = extractDeltaAfterDelivered(latestReply, wm.lastDeliveredReply || '');
+    if (!delta) {
+      if (statusState !== 'working') {
+        await watermarkStore.markDelivered(target, {
+          turn: info.turn,
+          statusMs: info.status_ms,
+          screenText,
+          deliveredReply: latestReply,
+        });
+      }
+      asyncStabilityMap.delete(target);
+      continue;
+    }
+
+    // Dedupe if Chief itself manually called `chief-notify` during this exact async wakeup
+    if (
+      typeof wm.lastManualNotifyAtMs === 'number' &&
+      nowMs - wm.lastManualNotifyAtMs < 60000 &&
+      (!info.status_ms || wm.lastManualNotifyAtMs >= info.status_ms - 15000)
+    ) {
+      await watermarkStore.markDelivered(target, {
+        turn: info.turn,
+        statusMs: info.status_ms,
+        screenText,
+        deliveredReply: latestReply,
+      });
+      asyncStabilityMap.delete(target);
+      logger(`suppressed duplicate async push target=${target}: Chief already ran chief-notify`);
+      results.push({ target, action: 'deduped_manual_notify' });
+      continue;
+    }
+
+    // If status is still 'working' (idle prompt with background tasks), require 2 stable ticks (~8s)
+    if (statusState === 'working') {
+      const prev = asyncStabilityMap.get(target);
+      const ticks = prev && prev.delta === delta ? prev.ticks + 1 : 1;
+      asyncStabilityMap.set(target, { delta, ticks });
+      if (ticks < 2) {
+        results.push({ target, action: 'stabilizing' });
+        continue;
+      }
+    }
+
+    // Re-check lease right before sending in case a live Kylon turn just started
+    const latestWm = await watermarkStore.read(target);
+    if (latestWm?.inLiveAcpTurn && processAliveFn(latestWm.acpPid)) {
+      asyncStabilityMap.delete(target);
+      continue;
+    }
+
+    const formatted = formatNotifyBody(delta, {
+      target,
+      turn: info.turn,
+      isFinal: statusState !== 'working',
+    });
+    if (formatted.text || formatted.hasRichPayload) {
+      const title = formatted.hasCard ? '异步更新（待确认）' : '异步任务更新';
+      const delivery = await deliverUpdate({
+        formatted,
+        target,
+        roomId: route.match.roomId || '',
+        threadRootId: route.match.threadRootId,
+        title,
+        urgent: true,
+        notifyRunner,
+        richDeliverer,
+        logger,
+      });
+      logger(
+        `pushed unsolicited async wakeup target=${target} mode=${delivery.mode} turn=${info.turn ?? '?'} thread=${route.match.threadRootId} hasCard=${formatted.hasCard} attachments=${formatted.attachmentCount} chars=${formatted.coreText.length}`
+      );
+      results.push({
+        target,
+        action: 'async_delivered',
+        mode: delivery.mode,
+        hasCard: formatted.hasCard,
+        attachmentCount: formatted.attachmentCount,
+      });
+    }
+
+    await watermarkStore.markDelivered(target, {
+      turn: info.turn,
+      statusMs: info.status_ms,
+      screenText,
+      deliveredReply: latestReply,
+    });
+    asyncStabilityMap.delete(target);
+  }
+
+  return results;
+}
+
+/**
+ * Scan for newly started named top-level `hc` sessions inside registered project repos
+ * (where `project.autoAttachNamedSessions === true`) and automatically open their dedicated
+ * Kylon Thread via `chief-thread open` after a short grace period.
+ */
+export async function scanForNewAutoAttachSessions({
+  config,
+  seenTerminalAddresses,
+  hcClientFactory = createHcClient,
+  threadSpawner = runChiefThread,
+  logger = log,
+  nowMs = Date.now(),
+  graceMs = AUTO_ATTACH_GRACE_MS,
+}) {
+  const enabledProjects = (config?.projects || []).filter((p) => p?.autoAttachNamedSessions && p?.repoPath);
+  if (enabledProjects.length === 0) return [];
+
+  const hc = hcClientFactory(config.hcBin || process.env.HERDR_HC_BIN || 'hc');
+  const terminals = await hc.list();
+  const attached = [];
+
+  for (const term of terminals) {
+    if (!term?.address || term.state !== 'live') continue;
+    if (seenTerminalAddresses.has(term.address)) continue;
+
+    if (!term.name) {
+      seenTerminalAddresses.add(term.address);
+      continue;
+    }
+
+    const project = resolveProjectByCwd(config, term.cwd);
+    if (!project || !project.autoAttachNamedSessions) {
+      seenTerminalAddresses.add(term.address);
+      continue;
+    }
+
+    let info;
+    try {
+      info = await hc.get(term.name);
+    } catch {
+      continue;
+    }
+
+    if (info?.state !== 'live') {
+      seenTerminalAddresses.add(term.address);
+      continue;
+    }
+
+    if (info.parent !== null && info.parent !== undefined) {
+      seenTerminalAddresses.add(term.address);
+      continue;
+    }
+
+    if (
+      info.labels?.kylon_thread ||
+      info.labels?.kylon_bind ||
+      info.labels?.kylon_origin === 'kylon_new' ||
+      findRouteForTarget(config, { roomId: project.roomId, roomName: project.roomName, target: term.name })
+    ) {
+      seenTerminalAddresses.add(term.address);
+      continue;
+    }
+
+    if (typeof info.created_ms === 'number' && nowMs - info.created_ms < graceMs) {
+      continue;
+    }
+
+    seenTerminalAddresses.add(term.address);
+    const roomRef = project.roomName || project.roomId;
+    const title = `${term.name} — ${roomRef}`;
+    try {
+      const res = await threadSpawner(['open', term.name, '--room', roomRef, '--title', title]);
+      logger(`auto-attached new named Mac session target=${term.name} address=${term.address} room=${roomRef} ok=${res?.ok}`);
+      attached.push({ target: term.name, address: term.address, room: roomRef });
+    } catch (err) {
+      logger(`auto-attach failed target=${term.name} room=${roomRef}: ${err.message}`);
+    }
+  }
+
+  return attached;
+}
+
+async function runDaemon() {
+  const watchStore = createWatchStore();
+  const watermarkStore = createWatermarkStore();
+  const stabilityMap = new Map();
+  const asyncStabilityMap = new Map();
+  const seenTerminalAddresses = new Set();
+
+  try {
+    const cfg = await loadConfig();
+    const hc = createHcClient(cfg.hcBin || process.env.HERDR_HC_BIN || 'hc');
+    const initial = await hc.list();
+    for (const t of initial) {
+      if (t?.address) seenTerminalAddresses.add(t.address);
+    }
+    log(
+      `herdr-watchd started pid=${process.pid} watchDir=${watchStore.baseDir} watermarkDir=${watermarkStore.baseDir} baselineTerminals=${seenTerminalAddresses.size}`
+    );
+  } catch (err) {
+    log(`herdr-watchd started pid=${process.pid} baseline warning: ${err.message}`);
+  }
+
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const tickets = await watchStore.list();
+      const activeTicketTargets = new Set(tickets.map((t) => t?.target).filter(Boolean));
+      for (const ticket of tickets) {
+        try {
+          await processWatchTicket(ticket, { watchStore, watermarkStore, stabilityMap });
+        } catch (err) {
+          log(`ticket error target=${ticket?.target}: ${err.message}`);
+        }
+      }
+
+      try {
+        const config = await loadConfig();
+        await scanBoundSessionsForAsyncWakeups({
+          config,
+          activeTicketTargets,
+          watermarkStore,
+          asyncStabilityMap,
+        });
+        await scanForNewAutoAttachSessions({ config, seenTerminalAddresses });
+      } catch (err) {
+        log(`watchd scan error: ${err.message}`);
+      }
+    } finally {
+      busy = false;
+    }
+  };
+
+  setInterval(() => {
+    void tick();
+  }, POLL_INTERVAL_MS);
+  void tick();
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('herdr-watchd.mjs')) {
+  void runDaemon();
+}

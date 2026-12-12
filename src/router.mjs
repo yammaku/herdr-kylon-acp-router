@@ -1,0 +1,2368 @@
+import { randomUUID } from 'node:crypto';
+import {
+  extractNewReply,
+  extractLatestTurnReply,
+  hasActiveForegroundSpinner,
+  isForegroundPromptIdle,
+} from './reply-extractor.mjs';
+import { readClaudeTurnReply } from './claude-transcript.mjs';
+import { createTurnStateStore } from './turn-state.mjs';
+import { createWatchStore } from './watch-store.mjs';
+import { createWatermarkStore } from './watermark-store.mjs';
+import { extractRichUiDirectives } from './ui-cards.mjs';
+import {
+  upsertRoute,
+  removeThreadRoute,
+  findRouteForTarget,
+  listRoomThreadRoutes,
+  markRouteHandedOver,
+  updateRouteSwitchState,
+  clearRoutePendingHandoff,
+} from './config.mjs';
+import { formatThreadLink } from './kylon-threads.mjs';
+import { buildBlockedDialogPayload } from './blocked-dialog.mjs';
+import {
+  detectProviderFromInfo,
+  buildContextHandoffPack,
+  formatLazyHandoffPrompt,
+  checkSessionBusyForSwitch,
+  DEFAULT_HANDOFF_DIR,
+} from './context-handoff.mjs';
+
+const defaultStateStore = createTurnStateStore();
+const defaultWatchStore = createWatchStore();
+const defaultWatermarkStore = createWatermarkStore();
+const VALID_SESSION_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/**
+ * Derive a short, scannable session tag (e.g. `chief3`, `t59`, or `ui-ux (t59)`).
+ */
+export function getSessionTag(route) {
+  if (!route?.target) return '';
+  const target = String(route.target).trim();
+  const title = String(route.title || '').trim();
+  // For unnamed terminal addresses like `t59`, include readable title if set
+  if (/^t[0-9a-z]{1,6}$/i.test(target) && title && title !== target && !title.startsWith(target)) {
+    const shortTitle = title.split(/\s+[—-]\s+/)[0].trim().slice(0, 28);
+    if (shortTitle) return `${shortTitle} · ${target}`;
+  }
+  return target;
+}
+
+/**
+ * Prepend a consistent `` `[<tag>]` `` marker to Chief replies so multi-thread feeds and
+ * mobile notifications always identify which local session answered.
+ */
+export function formatTaggedReply(text, route) {
+  const body = String(text || '').trim();
+  if (!body) return body;
+  const tag = getSessionTag(route);
+  if (!tag) return body;
+  const alreadyTagged =
+    body.startsWith(`\`[${tag}]\``) ||
+    body.startsWith(`[${tag}]`);
+  if (alreadyTagged) return body;
+  return body.includes('\n') ? `\`[${tag}]\`\n${body}` : `\`[${tag}]\` ${body}`;
+}
+
+function pathMatchesRepo(cwd, repoPath) {
+  if (!cwd || !repoPath) return false;
+  const a = String(cwd).replace(/\/+$/, '');
+  const b = String(repoPath).replace(/\/+$/, '');
+  return a === b || a.startsWith(`${b}/`);
+}
+
+function getLiveTerminalForTarget(terminals, target) {
+  return (terminals || []).find(
+    (t) => t?.state === 'live' && (t.name === target || t.address === target)
+  );
+}
+
+function getUnboundLiveRepoTerminals({ terminals, activeRoutes, project }) {
+  const boundKeys = new Set();
+  for (const r of activeRoutes) {
+    if (r.target) boundKeys.add(r.target);
+    const live = getLiveTerminalForTarget(terminals, r.target);
+    if (live?.address) boundKeys.add(live.address);
+    if (live?.name) boundKeys.add(live.name);
+  }
+  return (terminals || []).filter((t) => {
+    if (t?.state !== 'live') return false;
+    if (project?.repoPath && !pathMatchesRepo(t.cwd, project.repoPath)) return false;
+    if (t.name && boundKeys.has(t.name)) return false;
+    if (t.address && boundKeys.has(t.address)) return false;
+    return Boolean(t.name || t.address);
+  });
+}
+
+function buildAttachSessionCard(unboundLive, roomName) {
+  if (!Array.isArray(unboundLive) || unboundLive.length === 0) return null;
+
+  if (unboundLive.length === 1) {
+    const t = unboundLive[0];
+    const key = t.name || t.address;
+    const label = t.name ? `${t.name}（${t.agent || 'agent'}）` : `${t.where || t.address}（${t.address} · ${t.agent || 'agent'}）`;
+    return {
+      question: `本仓库发现 1 个尚未挂载到 ${roomName || '本房间'} 的在线会话：\`${key}\`。选择是否直接为它开一条新 Thread；未选择前保持现状。`,
+      actions: [
+        { actionId: `open_session_direct:${key}`, label: `挂载 ${label} 并开新 Thread`, style: 'primary' },
+        { actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' },
+      ],
+    };
+  }
+
+  return {
+    question: `选择要挂载到 ${roomName || '本房间'} 并新建独立 Thread 的本机会话；未选择前保持现状。`,
+    fieldId: 'open_session_target',
+    fieldLabel: '选择未挂载的本机会话',
+    options: unboundLive.slice(0, 15).map((t) => {
+      const key = t.name || t.address;
+      const title = t.name ? t.name : `${t.where || t.address} (${t.address})`;
+      const desc = [t.agent || 'agent', t.where && t.name ? t.where : '', `状态: ${t.status || 'live'}`]
+        .filter(Boolean)
+        .join(' · ');
+      return { label: title, value: key, description: desc };
+    }),
+    submitLabel: '挂载并开新 Thread',
+    cancelLabel: '暂不挂载',
+  };
+}
+
+async function openOrReuseSessionThread({ targetArg, customTitle, config, project, hc, parsed, threadsClient }) {
+  if (!parsed?.roomId) {
+    return '未识别到当前房间 ID，无法创建会话线程。';
+  }
+
+  let info;
+  try {
+    info = await hc.get(targetArg);
+  } catch {
+    return `本机 herdr-core 中未找到名为或地址为 \`${targetArg}\` 的会话（发 \`!status\` 查看可用会话）。`;
+  }
+  if (info.state !== 'live') {
+    return `会话 \`${targetArg}\` 当前不是运行状态（state=${info.state}），未创建线程。`;
+  }
+
+  const canonicalTarget = info.name || info.address || targetArg;
+  const existing =
+    findRouteForTarget(config, { roomId: parsed.roomId, roomName: parsed.roomName, target: canonicalTarget }) ||
+    (info.address && info.address !== canonicalTarget
+      ? findRouteForTarget(config, { roomId: parsed.roomId, roomName: parsed.roomName, target: info.address })
+      : null);
+
+  if (existing?.match?.threadRootId && !existing.handedOverTo) {
+    const link = formatThreadLink({
+      workspaceId: parsed.workspaceId,
+      roomId: parsed.roomId,
+      threadRootId: existing.match.threadRootId,
+      label: existing.title || canonicalTarget,
+    });
+    return `会话 \`${canonicalTarget}\` 已有专属线程：${link}，直接点进去对话即可。`;
+  }
+
+  if (!threadsClient) {
+    return '当前环境未启用线程创建器，请在目标 Thread 内使用 `!bind`。';
+  }
+
+  const defaultBaseTitle = info.name
+    ? `${info.name}${project?.roomName ? ` — ${project.roomName}` : ''}`
+    : `${info.where || info.address} (${info.address})`;
+  const displayTitle = customTitle || defaultBaseTitle;
+
+  const created = await threadsClient.createSessionThread({
+    workspaceId: parsed.workspaceId,
+    roomId: parsed.roomId,
+    target: canonicalTarget,
+    title: displayTitle,
+    agentName: info.status?.app || info.foreground?.name || '',
+    cwd: info.cwd || '',
+    participants: parsed.authorId ? [parsed.authorId] : [],
+  });
+
+  await upsertRoute(config.configPath, {
+    roomId: parsed.roomId,
+    roomName: parsed.roomName || project?.roomName,
+    threadRootId: created.threadRootId,
+    target: canonicalTarget,
+    title: created.title,
+    description: `Session thread for ${canonicalTarget}`,
+  });
+
+  if (typeof hc.setLabels === 'function') {
+    await hc
+      .setLabels(canonicalTarget, {
+        kylon_room: parsed.roomId,
+        kylon_thread: created.threadRootId,
+      })
+      .catch(() => {});
+  }
+
+  const link = formatThreadLink({
+    workspaceId: parsed.workspaceId,
+    roomId: parsed.roomId,
+    threadRootId: created.threadRootId,
+    label: created.title,
+  });
+  return `已为会话 \`${canonicalTarget}\` 创建专属线程：${link}，直接进入该线程即可 1:1 对话。`;
+}
+
+/**
+ * Intercept native Kylon UI card submissions from the Project Lobby attach card
+ * (`open_session_target="..."` or direct single-session attach button).
+ */
+export async function handleLobbyCardInteraction(userText, { config, project, hc, parsed, threadsClient }) {
+  if (!project || parsed?.threadRootId) return null;
+  const raw = String(userText || '');
+  if (!/Interaction:/i.test(raw)) return null;
+
+  if (/暂不挂载|open_session_cancel/i.test(raw)) {
+    return '已取消挂载，保持现状。';
+  }
+
+  const radioMatch = raw.match(/open_session_target\s*=\s*"([^"]+)"/);
+  if (radioMatch?.[1]) {
+    return openOrReuseSessionThread({
+      targetArg: radioMatch[1].trim(),
+      customTitle: '',
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
+    });
+  }
+
+  const directMatch = raw.match(/open_session_direct:([A-Za-z0-9._-]+)/);
+  if (directMatch?.[1]) {
+    return openOrReuseSessionThread({
+      targetArg: directMatch[1].trim(),
+      customTitle: '',
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
+    });
+  }
+
+  // Fallback for single-button click text: `User clicked "挂载 <name>（...） 并开新 Thread"`
+  const labelBtnMatch = raw.match(/clicked\s+"挂载\s+([^\s（(]+).*?并开新\s*Thread"/);
+  if (labelBtnMatch?.[1]) {
+    return openOrReuseSessionThread({
+      targetArg: labelBtnMatch[1].trim(),
+      customTitle: '',
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Render the Project Session Lobby response when someone messages a Project Room's
+ * main timeline (which is a Session Directory rather than a single Chief's chat box).
+ */
+export async function renderProjectLobby({ project, config, hc, parsed }) {
+  const roomRoutes = listRoomThreadRoutes(config, {
+    roomId: parsed?.roomId || project?.roomId,
+    roomName: parsed?.roomName || project?.roomName,
+  });
+
+  let terminals = [];
+  if (typeof hc?.list === 'function') {
+    try {
+      terminals = await hc.list();
+    } catch {
+      terminals = [];
+    }
+  }
+
+  const activeRoutes = roomRoutes.filter((r) => !r.handedOverTo);
+  const archivedRoutes = roomRoutes.filter((r) => Boolean(r.handedOverTo));
+
+  const lines = [
+    `当前处于项目会话大厅（${project?.roomName || parsed?.roomName || parsed?.roomId}），每个 \`herdr-core\` 会话对应独立 Thread，主时间线不直接转发普通对话。`,
+  ];
+
+  if (activeRoutes.length > 0) {
+    lines.push('');
+    lines.push('在线会话线程：');
+    for (const r of activeRoutes) {
+      const liveTerm = getLiveTerminalForTarget(terminals, r.target);
+      const stateLabel = liveTerm ? liveTerm.status || 'live' : 'offline';
+      const link = formatThreadLink({
+        workspaceId: parsed?.workspaceId,
+        roomId: parsed?.roomId || r.match.roomId,
+        threadRootId: r.match.threadRootId,
+        label: r.title || r.target,
+      });
+      lines.push(`- ${link} — \`${r.target}\`（${stateLabel}）`);
+    }
+  }
+
+  const unboundLive = getUnboundLiveRepoTerminals({ terminals, activeRoutes, project });
+
+  if (unboundLive.length > 0) {
+    lines.push('');
+    lines.push('本仓库尚未开线程的在线会话（可发 `!open <名称或地址>`，或直接点下方卡片一键挂载）：');
+    for (const t of unboundLive) {
+      const key = t.name || t.address;
+      const extra = [t.agent || 'agent', !t.name && t.where ? t.where : '', t.status || 'live']
+        .filter(Boolean)
+        .join(' · ');
+      lines.push(`- \`${key}\`（${extra}）— 发 \`!open ${key}\``);
+    }
+  }
+
+  lines.push('');
+  lines.push('新开会话请发 `!new <会话名> [agy|claude|codex] [可选初始任务]`。');
+
+  if (archivedRoutes.length > 0) {
+    lines.push(`历史已交接线程：${archivedRoutes.length} 条（发 \`!routes\` 查看完整映射）。`);
+  }
+
+  const cardSpec = buildAttachSessionCard(unboundLive, project?.roomName || parsed?.roomName);
+  return {
+    text: lines.join('\n'),
+    cardSpec,
+  };
+}
+
+/**
+ * Handle zero-LLM terminal control shortcuts (!status, !sessions, !open, !handover, !bind, !unbind, !routes, !screen, !stop, !keys, !help).
+ * Returns string response if handled, or null if this should go to forwardToChief.
+ */
+export async function handleShortcut(
+  userText,
+  {
+    config,
+    project = null,
+    route,
+    hc,
+    feedback,
+    parsed,
+    threadsClient = null,
+    stateStore = defaultStateStore,
+    watermarkStore = defaultWatermarkStore,
+    handoffOptions = {},
+  }
+) {
+  const trimmed = String(userText || '').trim();
+  if (!trimmed.startsWith('!')) return null;
+
+  const [rawCmd, ...args] = trimmed.split(/\s+/);
+  const cmd = rawCmd.toLowerCase();
+
+  if (cmd === '!help') {
+    return [
+      '可用快捷控制指令（零大模型开销，直接操控本机 herdr-core）：',
+      '- `!new <会话名> [agy|claude|codex] [可选初始任务]` — 在本机项目目录起新 `hc` 会话并自动开专属 Thread',
+      '- `!open <名称或地址> [标题]` — 将任意已有本机 `hc` 会话（如 `chief2` 或 `t59`）挂载到新 Thread',
+      '- `!sessions` / `!status` — 查看本机 `hc` 会话与本房间 Session Thread（主时间线含一键挂载卡片）',
+      '- `!handover <旧chief> <新chief> [标题]` — 归档旧会话 Thread、为新会话开新 Thread 并互相链接',
+      '- `!switch <agy|claude|codex> [--model <型号>] [--effort <强度>] [--perm <权限>] [--fresh] [--force]` — 在当前 Thread 内原地切换底层模型并自动携带原生上下文（`!switch preview` 先预览）',
+      '- `!bind <名称或地址>` — 在某条 Thread 内将其绑定到指定 `hc` 会话',
+      '- `!unbind` — 取消当前 Thread 的会话绑定',
+      '- `!routes` — 查看当前映射表中的所有 `Thread → Chief` 路由及在线状态',
+      '- `!last` — 拉取当前线程 Chief 最近一轮已完成的完整回复（含原生卡片/附件）',
+      '- `!screen [行数]` — 查看当前线程对应终端的最新画面（默认 40 行）',
+      '- `!stop` — 立即中断当前运行中的轮次（`hc interrupt`）',
+      '- `!now <新指令>` — Chief 正忙时立刻中断当前轮次并切到这条新指令',
+      '- `!keys <按键...>` — 向阻塞的交互弹窗发送按键（如 `!keys enter`、`!keys esc`）',
+    ].join('\n');
+  }
+
+  if (cmd === '!new') {
+    const sessionName = (args[0] || '').trim();
+    if (!sessionName) {
+      const presetList = Object.keys(config.spawnPresets || {}).join('|') || 'agy|claude|codex';
+      return `用法：\`!new <会话名> [${presetList}] [可选初始任务]\`（例如 \`!new ui-fix agy 帮我排查弹窗抖动\`）。`;
+    }
+    if (!VALID_SESSION_NAME_RE.test(sessionName)) {
+      return '会话名需以小写字母或数字开头，长度 1–32，仅含 `a-z`、`0-9`、`-`、`_`（例如 `chief4`、`ui-fix`）。';
+    }
+    if (!parsed?.roomId) {
+      return '未识别到当前房间 ID，无法新建会话线程。';
+    }
+    if (!project?.repoPath) {
+      return '当前房间尚未在 `routes.json` 的 `projects` 中配置项目目录（`repoPath`），无法直接拉起新会话。';
+    }
+    if (typeof hc?.run !== 'function') {
+      return '当前环境不支持通过 `hc run` 拉起新会话。';
+    }
+
+    // Reject if a live session with the same name already exists
+    let existingInfo = null;
+    try {
+      existingInfo = await hc.get(sessionName);
+    } catch {
+      existingInfo = null;
+    }
+    if (existingInfo?.state === 'live') {
+      return `本机已存在运行中的同名会话 \`${sessionName}\`；如需直接挂载它请发 \`!open ${sessionName}\`。`;
+    }
+
+    const presets = config.spawnPresets || {};
+    let presetKey = project.defaultPreset || 'agy';
+    let taskArgs = args.slice(1);
+    if (args[1] && presets[args[1].toLowerCase()]) {
+      presetKey = args[1].toLowerCase();
+      taskArgs = args.slice(2);
+    }
+    const preset = presets[presetKey];
+    if (!preset || !Array.isArray(preset.cmd) || preset.cmd.length === 0) {
+      return `未找到名为 \`${presetKey}\` 的启动预设（可用：${Object.keys(presets).join(' / ') || '无'}）。`;
+    }
+
+    const initialTask = taskArgs.join(' ').trim();
+    const argv = [...preset.cmd];
+    if (initialTask) {
+      if (preset.taskFlag) {
+        argv.push(preset.taskFlag, initialTask);
+      } else if (preset.taskPositional) {
+        argv.push(initialTask);
+      }
+    }
+
+    await hc.run({
+      name: sessionName,
+      cwd: project.repoPath,
+      argv,
+      labels: {
+        kylon_room: parsed.roomId,
+        kylon_origin: 'kylon_new',
+      },
+      noParent: true,
+      bg: true,
+    });
+
+    if (!threadsClient) {
+      return `已在本机拉起新会话 \`${sessionName}\`（${preset.label || presetKey}），但当前环境未启用自动建线程，请手动 \`!bind ${sessionName}\`。`;
+    }
+
+    const displayTitle = `${sessionName} — ${project.roomName || presetKey}`;
+    const created = await threadsClient.createSessionThread({
+      workspaceId: parsed.workspaceId,
+      roomId: parsed.roomId,
+      target: sessionName,
+      title: displayTitle,
+      agentName: preset.label || presetKey,
+      cwd: project.repoPath,
+      participants: parsed.authorId ? [parsed.authorId] : [],
+    });
+
+    await upsertRoute(config.configPath, {
+      roomId: parsed.roomId,
+      roomName: parsed.roomName || project.roomName,
+      threadRootId: created.threadRootId,
+      target: sessionName,
+      title: created.title,
+      description: `Session thread for ${sessionName} (${presetKey})`,
+    });
+
+    if (typeof hc.setLabels === 'function') {
+      await hc
+        .setLabels(sessionName, {
+          kylon_room: parsed.roomId,
+          kylon_thread: created.threadRootId,
+        })
+        .catch(() => {});
+    }
+
+    const link = formatThreadLink({
+      workspaceId: parsed.workspaceId,
+      roomId: parsed.roomId,
+      threadRootId: created.threadRootId,
+      label: created.title,
+    });
+    const taskNote = initialTask ? '并已送入初始任务，' : '';
+    return `已在本机拉起新会话 \`${sessionName}\`（${preset.label || presetKey} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`;
+  }
+
+  if (cmd === '!open') {
+    const targetName = args[0];
+    const customTitle = args.slice(1).join(' ').trim();
+    if (!targetName) {
+      return '用法：`!open <hc会话名或地址> [可选线程标题]`（例如 `!open chief2`、`!open t59 ui-ux`）。';
+    }
+    return openOrReuseSessionThread({
+      targetArg: targetName,
+      customTitle,
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
+    });
+  }
+
+  if (cmd === '!handover') {
+    const fromTarget = args[0];
+    const toTarget = args[1];
+    const customTitle = args.slice(2).join(' ').trim();
+    if (!fromTarget || !toTarget) {
+      return '用法：`!handover <旧会话名> <新会话名> [可选标题]`（例如 `!handover chief3 chief4 接棒发版回归`）。';
+    }
+    if (fromTarget === toTarget) {
+      return '旧会话名与新会话名不能相同。';
+    }
+    if (!parsed?.roomId) {
+      return '未识别到当前房间 ID，无法执行交接。';
+    }
+
+    let info;
+    try {
+      info = await hc.get(toTarget);
+    } catch {
+      return `本机 herdr-core 中未找到新会话 \`${toTarget}\`，请先确认新会话已启动。`;
+    }
+    if (info.state !== 'live') {
+      return `新会话 \`${toTarget}\` 当前不是运行状态（state=${info.state}），无法交接。`;
+    }
+
+    const oldRoute = findRouteForTarget(config, {
+      roomId: parsed.roomId,
+      roomName: parsed.roomName,
+      target: fromTarget,
+    });
+
+    let existingNew = findRouteForTarget(config, {
+      roomId: parsed.roomId,
+      roomName: parsed.roomName,
+      target: toTarget,
+    });
+
+    let newThreadRootId = existingNew?.match?.threadRootId || null;
+    let newTitle = customTitle || existingNew?.title || `${toTarget} — 接棒 ${fromTarget}`;
+
+    if (!newThreadRootId) {
+      if (!threadsClient) {
+        return '当前环境未启用线程创建器，无法自动建新线程。';
+      }
+      const created = await threadsClient.createSessionThread({
+        workspaceId: parsed.workspaceId,
+        roomId: parsed.roomId,
+        target: toTarget,
+        title: newTitle,
+        agentName: info.status?.app || info.foreground?.name || '',
+        cwd: info.cwd || '',
+        fromTarget,
+        fromThreadRootId: oldRoute?.match?.threadRootId || null,
+        participants: parsed.authorId ? [parsed.authorId] : [],
+      });
+      newThreadRootId = created.threadRootId;
+      newTitle = created.title;
+    }
+
+    await upsertRoute(config.configPath, {
+      roomId: parsed.roomId,
+      roomName: parsed.roomName || project?.roomName,
+      threadRootId: newThreadRootId,
+      target: toTarget,
+      title: newTitle,
+      handedOverFrom: fromTarget,
+      description: `Session thread for ${toTarget} (handed over from ${fromTarget})`,
+    });
+
+    if (typeof hc.setLabels === 'function') {
+      await hc
+        .setLabels(toTarget, {
+          kylon_room: parsed.roomId,
+          kylon_thread: newThreadRootId,
+        })
+        .catch(() => {});
+    }
+
+    const markedOld = await markRouteHandedOver(config.configPath, {
+      roomId: parsed.roomId,
+      fromTarget,
+      toTarget,
+      toThreadRootId: newThreadRootId,
+      toTitle: newTitle,
+    });
+
+    const newLink = formatThreadLink({
+      workspaceId: parsed.workspaceId,
+      roomId: parsed.roomId,
+      threadRootId: newThreadRootId,
+      label: newTitle,
+    });
+
+    if (markedOld?.match?.threadRootId && threadsClient) {
+      await threadsClient
+        .postThreadNote({
+          workspaceId: parsed.workspaceId,
+          roomId: parsed.roomId,
+          threadRootId: markedOld.match.threadRootId,
+          text: `会话 \`${fromTarget}\` 已交接给新会话 ${newLink}，本线程归档保留。`,
+        })
+        .catch(() => {});
+    }
+
+    return `已完成交接：\`${fromTarget}\` → ${newLink}。旧线程已归档并留有跳转链接，直接进入新线程继续对话即可。`;
+  }
+
+  if (cmd === '!bind') {
+    const targetName = args[0];
+    if (!targetName) {
+      return '用法：`!bind <hc会话名>`（请在对应 Thread 内执行；在项目大厅新开线程请用 `!open <hc会话名>`）。';
+    }
+    if (!parsed?.roomId) {
+      return '未识别到当前房间 ID，无法写入绑定。';
+    }
+    if (project && !parsed.threadRootId) {
+      return `主时间线作为项目会话大厅不直接绑定单一会话；请发 \`!open ${targetName}\` 为它开一条专属 Thread，或进到某条 Thread 里再发 \`!bind ${targetName}\`。`;
+    }
+    let info;
+    try {
+      info = await hc.get(targetName);
+    } catch {
+      return `本机 herdr-core 中未找到名为 \`${targetName}\` 的会话，未修改路由表（发 \`!status\` 查看可用会话）。`;
+    }
+    if (info.state !== 'live') {
+      return `会话 \`${targetName}\` 当前不是运行状态（state=${info.state}），未修改路由表。`;
+    }
+    const customTitle = args.slice(1).join(' ').trim();
+    await upsertRoute(config.configPath, {
+      roomId: parsed.roomId,
+      roomName: parsed.roomName || project?.roomName,
+      threadRootId: parsed.threadRootId,
+      target: targetName,
+      title: customTitle || targetName,
+    });
+    if (parsed.threadRootId && typeof hc.setLabels === 'function') {
+      await hc
+        .setLabels(targetName, {
+          kylon_room: parsed.roomId,
+          kylon_thread: parsed.threadRootId,
+        })
+        .catch(() => {});
+    }
+    return parsed.threadRootId
+      ? `已将当前 Thread（\`${parsed.threadRootId}\`）绑定到本机 \`${targetName}\`，下一条消息起直接发给它。`
+      : `已将当前房间默认目标切换为本机 \`${targetName}\`，下一条消息立刻生效。`;
+  }
+
+  if (cmd === '!unbind') {
+    if (!parsed?.threadRootId) {
+      return '`!unbind` 仅用于在 Thread 内取消该线程的会话绑定。';
+    }
+    const removed = await removeThreadRoute(config.configPath, {
+      roomId: parsed.roomId,
+      threadRootId: parsed.threadRootId,
+    });
+    if (!removed) {
+      return '当前 Thread 本身就没有独立绑定。';
+    }
+    return project
+      ? '已取消当前 Thread 的会话绑定；如需重新绑定请发 `!bind <会话名>`。'
+      : '已取消当前 Thread 的独立绑定，恢复跟随房间默认 Chief。';
+  }
+
+  if (cmd === '!sessions' && project && !parsed?.threadRootId) {
+    return renderProjectLobby({ project, config, hc, parsed });
+  }
+
+  if (cmd === '!status' || cmd === '!sessions') {
+    const table = await hc.listTable();
+    const parts = [];
+    if (route) {
+      const hoNote = route.handedOverTo
+        ? `（已交接给 ${formatThreadLink({
+            workspaceId: parsed?.workspaceId,
+            roomId: parsed?.roomId,
+            threadRootId: route.handedOverTo.threadRootId,
+            label: route.handedOverTo.title || route.handedOverTo.target,
+          })}）`
+        : '';
+      parts.push(`当前路由目标：\`${route.target}\`（模式：${route.mode}）${hoNote}`);
+      const parkedEntries = Object.values(route.providerSessions || {}).filter(
+        (p) => p?.target && p.target !== route.target
+      );
+      if (parkedEntries.length > 0) {
+        parts.push(
+          `同线程已停泊会话：${parkedEntries.map((p) => `\`${p.target}\` (${p.provider})`).join('、')}（可发 \`!switch <provider>\` 增量切回）`
+        );
+      }
+      if (route.pendingHandoff?.toTarget === route.target) {
+        parts.push(
+          `待注入交接上下文：${route.pendingHandoff.mode === 'delta' ? '增量' : '全量'}（来自 \`${route.pendingHandoff.fromTarget}\`，下条消息自动携带）`
+        );
+      }
+    } else if (project && !parsed?.threadRootId) {
+      parts.push(`当前位置：项目会话大厅（${project.roomName || parsed?.roomId}）`);
+    } else {
+      parts.push('当前线程尚未绑定本机会话（发 `!bind <会话名>` 绑定，或在主时间线发 `!open <会话名>` 新开线程）。');
+    }
+
+    const roomThreads = listRoomThreadRoutes(config, {
+      roomId: parsed?.roomId,
+      roomName: parsed?.roomName,
+    });
+    if (roomThreads.length > 0) {
+      parts.push('');
+      parts.push('本房间已绑定的 Session Thread：');
+      for (const r of roomThreads) {
+        const link = formatThreadLink({
+          workspaceId: parsed?.workspaceId,
+          roomId: parsed?.roomId || r.match.roomId,
+          threadRootId: r.match.threadRootId,
+          label: r.title || r.target,
+        });
+        const suffix = r.handedOverTo ? `（已交接 → \`${r.handedOverTo.target}\`）` : '';
+        parts.push(`- ${link} → \`${r.target}\`${suffix}`);
+      }
+    }
+
+    parts.push('');
+    parts.push(`\`\`\`\n${table || '(无运行中的 hc 会话)'}\n\`\`\``);
+    return parts.join('\n');
+  }
+
+  if (cmd === '!routes') {
+    if (config.routes.length === 0 && !config.fallbackTarget) {
+      return `映射表为空（${config.configPath}）。`;
+    }
+    const rows = [];
+    for (const r of config.routes) {
+      let state = 'offline';
+      try {
+        const info = await hc.get(r.target);
+        state = `${info.state}/${info.status?.state || 'idle'}`;
+      } catch {
+        state = 'not found';
+      }
+      const matchDesc = r.match?.threadRootId
+        ? formatThreadLink({
+            workspaceId: parsed?.workspaceId,
+            roomId: r.match.roomId,
+            threadRootId: r.match.threadRootId,
+            label: r.title || `thread:${r.match.threadRootId}`,
+          })
+        : r.match?.roomId
+          ? `room=${r.match.roomId}`
+          : 'any';
+      const hoSuffix = r.handedOverTo ? ` · 已交接→\`${r.handedOverTo.target}\`` : '';
+      rows.push(`- \`${r.id}\`: ${matchDesc} → \`${r.target}\` (${r.mode || config.defaultMode}, ${state}${hoSuffix})`);
+    }
+    if (config.fallbackTarget) {
+      rows.push(`- \`fallback\`: default → \`${config.fallbackTarget}\` (${config.defaultMode})`);
+    }
+    return `当前路由表（\`${config.configPath}\`）：\n${rows.join('\n')}`;
+  }
+
+  if (!route) {
+    return '当前房间/线程未配置目标 Chief，无法执行此指令（发送 `!routes` 查看映射表）。';
+  }
+
+  if (cmd === '!switch') {
+    return handleSwitchCommand({
+      args,
+      route,
+      config,
+      hc,
+      parsed,
+      watchStore: defaultWatchStore,
+      handoffOptions,
+    });
+  }
+
+  if (cmd === '!last') {
+    let info;
+    try {
+      info = await hc.get(route.target);
+    } catch {
+      return `本机 herdr-core 中未找到会话 \`${route.target}\`。`;
+    }
+    const snap = await hc.read(route.target, Math.max(config.readHistoryLines || 200, 220));
+    const screenText = snap.text || '';
+    const claudeReply = await readClaudeTurnReply(info).catch(() => '');
+    const reply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+    if (info.status?.state === 'working' && hasActiveForegroundSpinner(screenText) && !reply) {
+      return `\`${route.target}\` 目前正在前台运行中（turn ${info.turn ?? '?'}），尚未输出回复。发 \`!screen\` 可查看实时画面，或发 \`!stop\` 中断。`;
+    }
+    if (!reply) {
+      return `未在 \`${route.target}\` 终端历史中找到可提取的最新回复，可发 \`!screen\` 查看原始画面。`;
+    }
+    await watermarkStore
+      ?.markDelivered(route.target, {
+        turn: info.turn,
+        statusMs: info.status_ms,
+        screenText,
+        deliveredReply: reply,
+      })
+      .catch(() => {});
+    return { text: reply, richPostProcess: true };
+  }
+
+  if (cmd === '!screen') {
+    const lines = Math.min(Math.max(Number(args[0]) || 40, 10), 200);
+    const snap = await hc.read(route.target, lines);
+    const text = (snap.text || '').trim().slice(-3500);
+    return `\`${route.target}\` 最新画面（最多 ${lines} 行）：\n\`\`\`\n${text || '(空)'}\n\`\`\``;
+  }
+
+  if (cmd === '!stop') {
+    const cmdCtx = (await feedback?.markInterrupting(parsed, trimmed)) || parsed;
+    const saved = await stateStore.read(route.target);
+    if (saved.inFlight?.ctx) {
+      await feedback?.clearWorking(saved.inFlight.ctx);
+    }
+    await stateStore.clear(route.target);
+    await defaultWatchStore.clear(route.target);
+    await hc.interrupt(route.target);
+    await feedback?.markDone(cmdCtx);
+    return `已向 \`${route.target}\` 发送中断信号（\`hc interrupt\`），当前任务已停止。`;
+  }
+
+  if (cmd === '!keys') {
+    if (args.length === 0) {
+      return '用法：`!keys enter`、`!keys esc`、`!keys down enter`';
+    }
+    await hc.keys(route.target, args);
+    return `已向 \`${route.target}\` 发送按键：\`${args.join(' ')}\``;
+  }
+
+  if (cmd === '!now') {
+    if (args.length === 0) {
+      return '用法：`!now <要立刻执行的新指令>`（Chief 正忙时会先中断当前轮次，再立刻送入这条指令）。';
+    }
+    return null;
+  }
+
+  return null;
+}
+
+const PROVIDER_ALIASES = {
+  agy: 'agy',
+  antigravity: 'agy',
+  gemini: 'agy',
+  claude: 'claude',
+  'claude-code': 'claude',
+  codex: 'codex',
+  openai: 'codex',
+};
+
+function normalizeProviderAlias(token) {
+  const key = String(token || '').trim().toLowerCase();
+  return PROVIDER_ALIASES[key] || null;
+}
+
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+const PERMISSION_ALIASES = {
+  bypass: 'bypass',
+  yolo: 'bypass',
+  skip: 'bypass',
+  danger: 'bypass',
+  'bypasspermissions': 'bypass',
+  'dangerously-skip-permissions': 'bypass',
+  auto: 'auto',
+  edits: 'edits',
+  'accept-edits': 'edits',
+  acceptedits: 'edits',
+  plan: 'plan',
+  readonly: 'plan',
+  'read-only': 'plan',
+  ask: 'ask',
+  manual: 'ask',
+  safe: 'ask',
+};
+
+function normalizePermissionAlias(token) {
+  const key = String(token || '').trim().toLowerCase();
+  return PERMISSION_ALIASES[key] || '';
+}
+
+export function parseSwitchArgs(args = []) {
+  let targetArg = '';
+  let model = '';
+  let effort = '';
+  let permission = '';
+  let preview = false;
+  let fresh = false;
+  let force = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = String(args[i] || '').trim();
+    if (!raw) continue;
+    const lower = raw.toLowerCase();
+    if (lower === 'card' || lower === 'ui' || lower === 'menu') {
+      continue;
+    }
+    if (lower === 'preview' || lower === '--preview' || lower === '--dry-run') {
+      preview = true;
+      continue;
+    }
+    if (lower === '--fresh') {
+      fresh = true;
+      continue;
+    }
+    if (lower === '--force') {
+      force = true;
+      continue;
+    }
+    if (lower === '--model' && i + 1 < args.length) {
+      model = String(args[++i] || '').trim();
+      continue;
+    }
+    if (lower.startsWith('--model=')) {
+      model = raw.slice('--model='.length).trim();
+      continue;
+    }
+    if (lower === '--effort' && i + 1 < args.length) {
+      effort = String(args[++i] || '').trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--effort=')) {
+      effort = raw.slice('--effort='.length).trim().toLowerCase();
+      continue;
+    }
+    if ((lower === '--perm' || lower === '--permission') && i + 1 < args.length) {
+      permission = String(args[++i] || '').trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--perm=')) {
+      permission = raw.slice('--perm='.length).trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--permission=')) {
+      permission = raw.slice('--permission='.length).trim().toLowerCase();
+      continue;
+    }
+    if (!raw.startsWith('-') && !targetArg) {
+      targetArg = raw;
+    }
+  }
+
+  return { targetArg, model, effort, permission, preview, fresh, force };
+}
+
+async function allocateSwitchedSessionName(oldTarget, toProvider, hc) {
+  const baseRaw = String(oldTarget || 'session')
+    .toLowerCase()
+    .replace(/(?:-(?:agy|claude|codex))+(?:-\d+)?$/i, '')
+    .replace(/[^a-z0-9_-]/g, '');
+  const base = (baseRaw || 'session').slice(0, 20);
+
+  for (let n = 1; n <= 20; n++) {
+    const suffix = n === 1 ? `-${toProvider}` : `-${toProvider}-${n}`;
+    const candidate = `${base}${suffix}`.slice(0, 32);
+    try {
+      const existing = await hc.get(candidate);
+      if (!existing || existing.state !== 'live') {
+        return candidate;
+      }
+    } catch {
+      return candidate;
+    }
+  }
+  return `${base.slice(0, 12)}-${toProvider}-${Date.now().toString(36).slice(-4)}`;
+}
+
+function stripFlagWithValue(argv, flags) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i] || '');
+    if (flags.includes(a)) {
+      i += 1;
+      continue;
+    }
+    if (flags.some((f) => a.startsWith(`${f}=`))) {
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return out;
+}
+
+export function buildSpawnArgvForSwitch({
+  preset,
+  toProvider,
+  toTarget,
+  model = '',
+  effort = '',
+  permission = '',
+}) {
+  let argv = [...(preset?.cmd || [])];
+
+  // Apply explicit permission mode override (stripping any conflicting preset permission flag first)
+  const normPerm = permission ? normalizePermissionAlias(permission) : '';
+  if (normPerm) {
+    argv = argv.filter(
+      (a) =>
+        a !== '--dangerously-skip-permissions' &&
+        a !== '--dangerously-bypass-approvals-and-sandbox' &&
+        a !== '--full-auto'
+    );
+    argv = stripFlagWithValue(argv, ['--permission-mode', '--mode', '-s', '--sandbox', '-a', '--ask-for-approval']);
+
+    if (toProvider === 'claude') {
+      if (normPerm === 'bypass') argv.push('--dangerously-skip-permissions');
+      else if (normPerm === 'auto') argv.push('--permission-mode', 'auto');
+      else if (normPerm === 'edits') argv.push('--permission-mode', 'acceptEdits');
+      else if (normPerm === 'plan') argv.push('--permission-mode', 'plan');
+      else if (normPerm === 'ask') argv.push('--permission-mode', 'manual');
+    } else if (toProvider === 'agy') {
+      if (normPerm === 'bypass') argv.push('--dangerously-skip-permissions');
+      else if (normPerm === 'auto') argv.push('--mode', 'auto');
+      else if (normPerm === 'edits') argv.push('--mode', 'accept-edits');
+      else if (normPerm === 'plan') argv.push('--mode', 'plan');
+      // `ask`: omit bypass/auto so agy prompts interactively
+    } else if (toProvider === 'codex') {
+      if (normPerm === 'bypass') argv.push('--dangerously-bypass-approvals-and-sandbox');
+      else if (normPerm === 'auto') argv.push('-s', 'workspace-write', '-a', 'on-request');
+      else if (normPerm === 'edits') argv.push('-s', 'workspace-write', '-a', 'on-request');
+      else if (normPerm === 'plan') argv.push('-s', 'read-only', '-a', 'on-request');
+      else if (normPerm === 'ask') argv.push('-s', 'workspace-write', '-a', 'untrusted');
+    }
+  }
+
+  if (toProvider === 'codex' && !argv.includes('--no-daemon')) {
+    argv.push('--no-daemon');
+  }
+  let sessionUuid = null;
+  if (toProvider === 'claude') {
+    sessionUuid = randomUUID();
+    if (!argv.includes('--session-id')) {
+      argv.push('--session-id', sessionUuid);
+    }
+    if (!argv.includes('-n') && !argv.includes('--name')) {
+      argv.push('-n', toTarget);
+    }
+  }
+  if (model) {
+    argv = stripFlagWithValue(argv, ['--model', '-m']);
+    argv.push('--model', model);
+  }
+  if (effort) {
+    if (toProvider === 'claude' || toProvider === 'agy') {
+      argv = stripFlagWithValue(argv, ['--effort']);
+      argv.push('--effort', effort);
+    } else if (toProvider === 'codex') {
+      argv.push('-c', `model_reasoning_effort="${effort}"`);
+    }
+  }
+  return { argv, sessionUuid };
+}
+
+async function waitBrieflyForBoot(hc, target, maxWaitMs = 8000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      const info = await hc.get(target);
+      const st = info?.status?.state;
+      if (st === 'idle' || st === 'done' || st === 'blocked' || info?.reported) {
+        return info;
+      }
+    } catch {
+      // keep polling briefly while hc registers the terminal
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return hc.get(target).catch(() => null);
+}
+
+function formatHandoffSourceLabel(sourceKind) {
+  switch (sourceKind) {
+    case 'claude_native_jsonl':
+      return 'Claude 原生会话日志';
+    case 'agy_native_jsonl':
+      return 'Antigravity 原生会话日志';
+    case 'codex_native_jsonl':
+      return 'Codex 原生会话日志';
+    default:
+      return '终端历史兜底';
+  }
+}
+
+async function handleSwitchCommand({
+  args,
+  route,
+  config,
+  hc,
+  parsed,
+  watchStore = defaultWatchStore,
+  handoffOptions = {},
+}) {
+  const opts = parseSwitchArgs(args);
+  const oldTarget = route.target;
+  const presets = config.spawnPresets || {};
+  const availablePresets = Object.keys(presets);
+
+  let oldInfo;
+  try {
+    oldInfo = await hc.get(oldTarget);
+  } catch (err) {
+    return `本机 herdr-core 中未找到当前会话 \`${oldTarget}\`（${err.message}），无法切换。`;
+  }
+  const oldProvider = detectProviderFromInfo(oldInfo);
+
+  // 1. `!switch` with no target & not preview -> show concise status + native interactive switcher card
+  if (!opts.targetArg && !opts.preview) {
+    const lines = [
+      `当前线程活跃会话：\`${oldTarget}\`（provider: \`${oldProvider}\`，状态: \`${oldInfo.status?.state || oldInfo.state}\`）。`,
+    ];
+    const parked = Object.values(route.providerSessions || {}).filter(
+      (p) => p?.target && p.target !== oldTarget
+    );
+    if (parked.length > 0) {
+      lines.push(
+        `同线程已停泊：${parked.map((p) => `\`${p.target}\` (${p.provider})`).join('、')}。`
+      );
+    }
+    if (route.pendingHandoff?.toTarget === oldTarget) {
+      lines.push(
+        `待注入交接：\`${route.pendingHandoff.mode}\`（来自 \`${route.pendingHandoff.fromTarget}\`，下条消息自动携带）。`
+      );
+    }
+    lines.push('请在下方卡片直接选择目标模型、思考强度与权限模式（也可继续用命令行写法，如 `!switch claude --effort high --perm bypass`）。');
+    return {
+      text: lines.join('\n'),
+      cardSpec: buildSwitchCardSpec({ oldTarget, oldProvider, route, config }),
+    };
+  }
+
+  // Validate explicit effort / permission overrides early before touching hc
+  if (opts.effort && !VALID_EFFORTS.has(opts.effort)) {
+    return `不支持的推理强度 \`${opts.effort}\`，可选：\`low\`、\`medium\`、\`high\`、\`xhigh\`、\`max\`。`;
+  }
+  const normalizedPerm = opts.permission ? normalizePermissionAlias(opts.permission) : '';
+  if (opts.permission && !normalizedPerm) {
+    return `不支持的权限模式 \`${opts.permission}\`，可选：\`bypass\`（免确认）、\`auto\`、\`edits\`（自动改文件）、\`plan\`（只读规划）、\`ask\`（逐项确认）。`;
+  }
+
+  // 2. `!switch preview` -> dry-run extraction & quality inspection without switching
+  if (opts.preview) {
+    const previewProvider = normalizeProviderAlias(opts.targetArg) || (oldProvider === 'claude' ? 'agy' : 'claude');
+    const pack = await buildContextHandoffPack({
+      mode: 'full',
+      oldTarget,
+      oldProvider,
+      toTarget: `${oldTarget}-preview`,
+      toProvider: previewProvider,
+      oldInfo,
+      hc,
+      handoffDir: handoffOptions.handoffDir || DEFAULT_HANDOFF_DIR,
+      threadKey: parsed?.threadRootId || route.id || oldTarget,
+      resolveOptions: {
+        ...(handoffOptions.resolveOptions || {}),
+        knownTranscriptPath: route.providerSessions?.[oldProvider]?.transcriptPath || undefined,
+      },
+      execGit: handoffOptions.execGit,
+    });
+    const st = pack.stats;
+    const lines = [
+      `交接预演完成（未切换，仍绑定 \`${oldTarget}\`）：`,
+      `- 数据源：${formatHandoffSourceLabel(st.sourceKind)}${st.transcriptPath ? `（\`${st.transcriptPath}\`）` : ''}`,
+      `- 原生压缩摘要：${st.hadCompactionSummary ? '已命中（直接继承旧会话最新压缩摘要）' : '无（按原始目标 + 最近轮次打包）'}`,
+      `- 轮次覆盖：纳入 ${st.includedTurns}/${st.totalTurns} 轮${st.omittedTurns > 0 ? `（省略 ${st.omittedTurns} 轮，完整归档可按需检索）` : ''}，约 ~${st.approxTokens} tokens`,
+      ...(pack.groundTruth?.branch ? [`- 工作区现场：分支 \`${pack.groundTruth.branch}\`，同仓活跃 Agent ${pack.groundTruth.siblingSessions.length} 个`] : []),
+      ...(st.lastTurnSnippet ? [`- 最新一轮摘要（${st.lastTurnRole}）：${st.lastTurnSnippet}`] : []),
+      `- 交接文件：\`${pack.handoffFile}\``,
+      `- 完整归档：\`${pack.archiveFile}\``,
+    ];
+    return lines.join('\n');
+  }
+
+  // 3. Guard against disrupting active foreground or background work (unless `--force`)
+  if (!opts.force && oldInfo.state === 'live') {
+    const screenSnap =
+      oldInfo.status?.state === 'working' && typeof hc.read === 'function'
+        ? await hc.read(oldTarget, 30).catch(() => ({ text: '' }))
+        : { text: '' };
+    const busyCheck = checkSessionBusyForSwitch(oldInfo, screenSnap?.text || '');
+    if (busyCheck.busy) {
+      if (busyCheck.reason === 'foreground_working') {
+        return `当前会话 \`${oldTarget}\` 正在前台执行中，为避免打断当前轮次未执行切换。请等它完成、发 \`!stop\`，或明确加 \`--force\`（例如 \`!switch ${opts.targetArg} --force\`）。`;
+      }
+      const recSummary = busyCheck.activeRecords
+        .slice(0, 4)
+        .map((r) => `\`${r.title}\``)
+        .join('、');
+      return `当前会话 \`${oldTarget}\` 还有 ${busyCheck.activeRecords.length} 个后台任务在运行（${recSummary}）。为避免破坏后台工作未执行切换；确认要停泊旧会话并切换请加 \`--force\`。`;
+    }
+  }
+
+  const normalizedProvider = normalizeProviderAlias(opts.targetArg);
+  const nowMs = Date.now();
+  const threadKey = parsed?.threadRootId || route.id || oldTarget;
+  const knownOldTranscript = route.providerSessions?.[oldProvider]?.transcriptPath || undefined;
+  const nextProviderSessions = { ...(route.providerSessions || {}) };
+
+  let toTarget = '';
+  let toProvider = normalizedProvider || 'unknown';
+  let pack = null;
+  let switchMode = 'full';
+  let reusedParked = false;
+  let deltaFallbackNotice = '';
+  let spawnedSessionUuid = null;
+  let bootedInfo = null;
+
+  const hasExplicitLaunchOverrides = Boolean(opts.model || opts.effort || normalizedPerm);
+
+  if (normalizedProvider) {
+    // Switching by provider slug (`agy` / `claude` / `codex`)
+    if (normalizedProvider === oldProvider && !opts.fresh && !hasExplicitLaunchOverrides) {
+      return `当前会话 \`${oldTarget}\` 已经在用 \`${oldProvider}\` 了；如需新开会话或调整型号/推理强度/权限，请加 \`--fresh\`、\`--model\`、\`--effort\` 或 \`--perm\`。`;
+    }
+
+    const parked = nextProviderSessions[normalizedProvider];
+    if (!opts.fresh && !hasExplicitLaunchOverrides && parked?.target && parked.target !== oldTarget) {
+      let parkedInfo = null;
+      try {
+        parkedInfo = await hc.get(parked.target);
+      } catch {
+        parkedInfo = null;
+      }
+      if (parkedInfo?.state === 'live') {
+        // Attempt returning-provider delta handoff first (T3 Code PR #38388 pattern)
+        const deltaPack = await buildContextHandoffPack({
+          mode: 'delta',
+          oldTarget,
+          oldProvider,
+          toTarget: parked.target,
+          toProvider: normalizedProvider,
+          oldInfo,
+          sinceTimestampMs: parked.parkedAtMs || 0,
+          hc,
+          handoffDir: handoffOptions.handoffDir || DEFAULT_HANDOFF_DIR,
+          threadKey,
+          nowMs,
+          resolveOptions: {
+            ...(handoffOptions.resolveOptions || {}),
+            knownTranscriptPath: knownOldTranscript,
+          },
+          execGit: handoffOptions.execGit,
+        });
+
+        if (!deltaPack.stats.deltaOverflow) {
+          toTarget = parked.target;
+          toProvider = normalizedProvider;
+          pack = deltaPack;
+          switchMode = 'delta';
+          reusedParked = true;
+        } else {
+          deltaFallbackNotice = '（离开期间新增内容超过增量阈值，已自动改为新会话全量交接）';
+        }
+      }
+    }
+
+    if (!reusedParked) {
+      const preset = presets[normalizedProvider];
+      if (!preset || !Array.isArray(preset.cmd) || preset.cmd.length === 0) {
+        return `未在配置中找到 \`${normalizedProvider}\` 的启动预设（可用：${availablePresets.join(' / ') || '无'}）。`;
+      }
+      if (typeof hc?.run !== 'function') {
+        return '当前环境不支持通过 `hc run` 启动新模型会话。';
+      }
+
+      toTarget = await allocateSwitchedSessionName(oldTarget, normalizedProvider, hc);
+      toProvider = normalizedProvider;
+      const targetCwd = oldInfo?.foreground?.cwd || oldInfo?.cwd || '';
+
+      pack = await buildContextHandoffPack({
+        mode: 'full',
+        oldTarget,
+        oldProvider,
+        toTarget,
+        toProvider,
+        oldInfo,
+        hc,
+        handoffDir: handoffOptions.handoffDir || DEFAULT_HANDOFF_DIR,
+        threadKey,
+        nowMs,
+        resolveOptions: {
+          ...(handoffOptions.resolveOptions || {}),
+          knownTranscriptPath: knownOldTranscript,
+        },
+        execGit: handoffOptions.execGit,
+      });
+
+      const { argv, sessionUuid } = buildSpawnArgvForSwitch({
+        preset,
+        toProvider,
+        toTarget,
+        model: opts.model,
+        effort: opts.effort,
+        permission: normalizedPerm,
+      });
+      spawnedSessionUuid = sessionUuid;
+
+      await hc.run({
+        name: toTarget,
+        cwd: targetCwd || undefined,
+        argv,
+        labels: {
+          kylon_room: parsed?.roomId || route.match?.roomId || '',
+          kylon_thread: parsed?.threadRootId || route.match?.threadRootId || '',
+          kylon_origin: 'kylon_switch',
+        },
+        noParent: true,
+        bg: true,
+      });
+
+      bootedInfo = await waitBrieflyForBoot(hc, toTarget, handoffOptions.bootWaitMs ?? 8000);
+    }
+  } else {
+    // Switching to an existing live named/addressed `hc` session directly
+    if (opts.targetArg === oldTarget) {
+      return `当前线程已经绑定在 \`${oldTarget}\`。`;
+    }
+    let existingInfo;
+    try {
+      existingInfo = await hc.get(opts.targetArg);
+    } catch {
+      return `未识别模型预设或本机会话 \`${opts.targetArg}\`（支持预设：${availablePresets.join(' / ')}，或已有在线 \`hc\` 会话名）。`;
+    }
+    if (existingInfo?.state !== 'live') {
+      return `目标会话 \`${opts.targetArg}\` 当前不在线（state=${existingInfo?.state}），无法切换。`;
+    }
+    toTarget = existingInfo.name || opts.targetArg;
+    toProvider = detectProviderFromInfo(existingInfo);
+    pack = await buildContextHandoffPack({
+      mode: 'full',
+      oldTarget,
+      oldProvider,
+      toTarget,
+      toProvider,
+      oldInfo,
+      hc,
+      handoffDir: handoffOptions.handoffDir || DEFAULT_HANDOFF_DIR,
+      threadKey,
+      nowMs,
+      resolveOptions: {
+        ...(handoffOptions.resolveOptions || {}),
+        knownTranscriptPath: knownOldTranscript,
+      },
+      execGit: handoffOptions.execGit,
+    });
+    if (typeof hc.setLabels === 'function' && (parsed?.threadRootId || route.match?.threadRootId)) {
+      await hc
+        .setLabels(toTarget, {
+          kylon_room: parsed?.roomId || route.match?.roomId || '',
+          kylon_thread: parsed?.threadRootId || route.match?.threadRootId || '',
+        })
+        .catch(() => {});
+    }
+  }
+
+  // Park outgoing session metadata (never kill it!) and record new active target
+  if (oldProvider !== 'unknown') {
+    nextProviderSessions[oldProvider] = {
+      ...(nextProviderSessions[oldProvider] || {}),
+      target: oldTarget,
+      provider: oldProvider,
+      parkedAtMs: nowMs,
+      transcriptPath: pack.stats.transcriptPath || nextProviderSessions[oldProvider]?.transcriptPath || null,
+      lastMessageTsMs: pack.stats.latestTurnTsMs || nowMs,
+    };
+  }
+  if (toProvider !== 'unknown') {
+    nextProviderSessions[toProvider] = {
+      ...(nextProviderSessions[toProvider] || {}),
+      target: toTarget,
+      provider: toProvider,
+      activatedAtMs: nowMs,
+      ...(spawnedSessionUuid ? { sessionId: spawnedSessionUuid } : {}),
+    };
+  }
+
+  const pendingHandoff = {
+    mode: switchMode,
+    fromTarget: oldTarget,
+    fromProvider: oldProvider,
+    toTarget,
+    toProvider,
+    handoffFile: pack.handoffFile,
+    archiveFile: pack.archiveFile,
+    stats: {
+      sourceKind: pack.stats.sourceKind,
+      hadCompactionSummary: pack.stats.hadCompactionSummary,
+      totalTurns: pack.stats.totalTurns,
+      includedTurns: pack.stats.includedTurns,
+      omittedTurns: pack.stats.omittedTurns,
+      approxTokens: pack.stats.approxTokens,
+    },
+    createdAt: new Date(nowMs).toISOString(),
+  };
+
+  await updateRouteSwitchState(config.configPath, {
+    roomId: parsed?.roomId || route.match?.roomId,
+    threadRootId: parsed?.threadRootId || route.match?.threadRootId || null,
+    target: toTarget,
+    providerSessions: nextProviderSessions,
+    pendingHandoff,
+  });
+
+  // Clear old watch ticket so watchd doesn't post stale background notices from the parked session
+  await watchStore?.clear(oldTarget).catch(() => {});
+
+  const st = pack.stats;
+  const modeDesc = reusedParked
+    ? `增量切回已停泊会话（补充离开期间 ${st.includedTurns} 轮增量）`
+    : `新会话全量交接${deltaFallbackNotice}`;
+
+  const extraTags = [
+    opts.model || '',
+    opts.effort ? `effort=${opts.effort}` : '',
+    normalizedPerm ? `perm=${normalizedPerm}` : '',
+  ].filter(Boolean);
+  const targetMeta = extraTags.length > 0 ? `${toProvider} / ${extraTags.join(', ')}` : toProvider;
+
+  const summaryLines = [
+    `已在当前 Thread 原地切换：\`${oldTarget}\` (${oldProvider}) → \`${toTarget}\` (${targetMeta})。`,
+    `- 方式：${modeDesc}（旧会话 \`${oldTarget}\` 已停泊保留，未销毁）`,
+    `- 上下文来源：${formatHandoffSourceLabel(st.sourceKind)}${st.hadCompactionSummary ? '（含最新原生压缩摘要）' : ''}，纳入 ${st.includedTurns}/${st.totalTurns} 轮（约 ~${st.approxTokens} tokens）`,
+    `- 交接文件：\`${pack.handoffFile}\``,
+    '- 你直接在这个 Thread 发下一条消息时，新模型会自动先读取交接文件再接着干活。',
+  ];
+
+  if (bootedInfo?.status?.state === 'blocked') {
+    const blockedSnap =
+      typeof hc.read === 'function' ? await hc.read(toTarget, 30).catch(() => ({ text: '' })) : { text: '' };
+    const blockedPayload = buildBlockedDialogPayload({
+      target: toTarget,
+      info: bootedInfo,
+      screenText: blockedSnap?.text || '',
+      hadIncomingMessage: false,
+    });
+    summaryLines.push('', blockedPayload.text);
+    return {
+      text: summaryLines.join('\n'),
+      cardSpec: blockedPayload.cardSpec,
+    };
+  }
+
+  return summaryLines.join('\n');
+}
+
+const PROVIDER_DISPLAY = {
+  agy: { label: 'Antigravity (Gemini)', desc: '切换到 Gemini / Antigravity' },
+  claude: { label: 'Claude Code', desc: '切换到 Claude Code' },
+  codex: { label: 'Codex', desc: '切换到 OpenAI Codex' },
+};
+
+/**
+ * Build a mobile-friendly native Kylon UI card for selecting target provider,
+ * reasoning effort, permission mode, reuse vs fresh session, and optional exact model.
+ */
+export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route = {}, config = {} } = {}) {
+  const presets = config?.spawnPresets || {};
+  const presetKeys = Object.keys(presets).length > 0 ? Object.keys(presets) : ['agy', 'claude', 'codex'];
+  const parkedMap = route?.providerSessions || {};
+
+  // Order alternate providers first so switching away from the current provider is the top tap
+  const orderedKeys = [
+    ...presetKeys.filter((k) => k !== oldProvider),
+    ...presetKeys.filter((k) => k === oldProvider),
+  ];
+
+  const providerOptions = orderedKeys.map((key) => {
+    const meta = PROVIDER_DISPLAY[key] || {
+      label: presets[key]?.label || key,
+      desc: `切换到 ${presets[key]?.label || key}`,
+    };
+    const parked = parkedMap[key];
+    let description = meta.desc;
+    if (key === oldProvider) {
+      description = `当前正在使用（${oldTarget}）；配合「新开空白会话」或修改强度/权限可同家重开`;
+    } else if (parked?.target && parked.target !== oldTarget) {
+      description = `已有停泊会话 ${parked.target}，默认增量切回保留原有记忆`;
+    }
+    return {
+      value: key,
+      label: meta.label,
+      description,
+    };
+  });
+
+  const lead = `切换当前线程的底层模型（当前：${oldTarget} / ${oldProvider}；随时可提交，未提交前保持当前会话不变）`;
+
+  const blocks = [
+    { type: 'markdown', content: lead },
+    {
+      type: 'field_group',
+      fields: [
+        {
+          type: 'radio_group',
+          fieldId: 'switch_provider',
+          label: '目标模型（也可在 Other 填已有在线会话名）',
+          options: providerOptions,
+        },
+        {
+          type: 'select',
+          fieldId: 'switch_effort',
+          label: '思考强度（可选，不选则保持默认）',
+          options: [
+            { value: 'default', label: '保持模型默认强度（推荐）' },
+            { value: 'low', label: 'low（快速轻思考）' },
+            { value: 'medium', label: 'medium（均衡）' },
+            { value: 'high', label: 'high（深度思考）' },
+            { value: 'xhigh', label: 'xhigh（超高强度）' },
+            { value: 'max', label: 'max（最大思考预算）' },
+          ],
+        },
+        {
+          type: 'select',
+          fieldId: 'switch_perm',
+          label: '权限模式（可选，不选则保持预设默认）',
+          options: [
+            { value: 'default', label: '保持预设默认（Claude / Gemini 默认免确认）' },
+            { value: 'bypass', label: 'bypass（免确认，dangerously-skip-permissions）' },
+            { value: 'auto', label: 'auto（自动安全策略）' },
+            { value: 'edits', label: 'edits（自动改文件，命令需确认）' },
+            { value: 'plan', label: 'plan（只读规划，不改文件）' },
+            { value: 'ask', label: 'ask（逐项弹窗确认）' },
+          ],
+        },
+        {
+          type: 'select',
+          fieldId: 'switch_mode',
+          label: '会话方式（可选，不选则优先增量切回）',
+          options: [
+            { value: 'reuse', label: '优先增量切回停泊会话（推荐，首次自动新开）' },
+            { value: 'fresh', label: '强制新开空白会话（灌入最新交接）' },
+          ],
+        },
+        {
+          type: 'input',
+          fieldId: 'switch_model',
+          label: '指定具体型号（可选，留空用默认）',
+          placeholder: '例如 gemini-4-neon-xhigh 或 claude-fable-5-2',
+          maxLength: 100,
+        },
+      ],
+    },
+  ];
+
+  const actions = [
+    { type: 'button', actionId: 'switch_confirm', label: '确认切换模型', style: 'primary' },
+    { type: 'button', actionId: 'switch_preview', label: '仅预演交接质量', style: 'secondary' },
+    { type: 'button', actionId: 'switch_cancel', label: '暂不切换', style: 'secondary' },
+  ];
+
+  const fallbackText =
+    `切换当前线程的底层模型（当前：${oldTarget} / ${oldProvider}）。` +
+    `可选目标：${providerOptions.map((o) => o.label).join(' / ')}；可选思考强度、权限模式、会话复用方式及具体型号。` +
+    '点「确认切换模型」原地切换，点「仅预演交接质量」只预览不切换，点「暂不切换」保持现状。';
+
+  return { blocks, actions, fallbackText };
+}
+
+function extractInteractionField(raw, fieldId) {
+  const escaped = fieldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Match `fieldId="value"` or `"fieldId": "value"`
+  const quoted = raw.match(new RegExp(`(?:"?${escaped}"?)\\s*(?:=|:)\\s*"([^"]*)"`));
+  if (quoted) return quoted[1].trim();
+  const bare = raw.match(new RegExp(`\\b${escaped}\\s*=\\s*([^,;\\s\\n]+)`));
+  if (bare) return bare[1].trim();
+  return '';
+}
+
+/**
+ * Parse a Kylon UI card submission from the `!switch` selection card.
+ */
+export function parseSwitchCardInteraction(userText) {
+  const raw = String(userText || '');
+  const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
+  if (!interactionMatch) return null;
+  const interactionText = interactionMatch[0];
+  const isSwitchCard =
+    /切换当前线程的底层模型|switch_(?:provider|effort|perm|mode|model|confirm|preview|cancel)|确认切换模型|仅预演交接质量/.test(
+      raw
+    );
+  if (!isSwitchCard) return null;
+
+  // Match button clicks strictly inside the `Interaction:` payload (never the card summary text!)
+  if (/clicked\s+"?[^"\n]*暂不切换|switch_cancel/i.test(interactionText)) {
+    return { action: 'cancel' };
+  }
+  if (/clicked\s+"?[^"\n]*仅预演交接质量|switch_preview/i.test(interactionText)) {
+    return { action: 'preview' };
+  }
+  if (/clicked\s+"?[^"\n]*确认切换模型|switch_confirm/i.test(interactionText)) {
+    return {
+      action: 'confirm',
+      provider: extractInteractionField(interactionText, 'switch_provider'),
+      effort: extractInteractionField(interactionText, 'switch_effort'),
+      permission: extractInteractionField(interactionText, 'switch_perm'),
+      mode: extractInteractionField(interactionText, 'switch_mode'),
+      model: extractInteractionField(interactionText, 'switch_model'),
+    };
+  }
+  return null;
+}
+
+/**
+ * Handle a submitted `!switch` native Kylon UI card directly without waking any LLM.
+ */
+export async function handleSwitchCardInteraction(
+  userText,
+  { route, config, hc, parsed, watchStore = defaultWatchStore, handoffOptions = {} } = {}
+) {
+  const sub = parseSwitchCardInteraction(userText);
+  if (!sub) return null;
+  if (!route?.target) {
+    return '当前线程未绑定本机会话，无法执行模型切换。';
+  }
+
+  if (sub.action === 'cancel') {
+    return `已取消模型切换，继续使用当前会话 \`${route.target}\`。`;
+  }
+
+  if (sub.action === 'preview') {
+    return handleSwitchCommand({
+      args: ['preview'],
+      route,
+      config,
+      hc,
+      parsed,
+      watchStore,
+      handoffOptions,
+    });
+  }
+
+  if (!sub.provider) {
+    return '未选择目标模型，请重新发送 `!switch` 选择目标模型后再确认切换。';
+  }
+
+  const args = [sub.provider];
+  if (sub.model) args.push('--model', sub.model);
+  if (sub.effort && sub.effort !== 'default') args.push('--effort', sub.effort);
+  if (sub.permission && sub.permission !== 'default') args.push('--perm', sub.permission);
+  if (sub.mode === 'fresh') args.push('--fresh');
+
+  return handleSwitchCommand({
+    args,
+    route,
+    config,
+    hc,
+    parsed,
+    watchStore,
+    handoffOptions,
+  });
+}
+
+async function waitUntilIdleOrBlocked({
+  target,
+  config,
+  hc,
+  signal,
+  firstSendText = null,
+  beforeText = '',
+  beforeStatusMsg = '',
+  deadlineMs = null,
+  turnStartedMs = 0,
+  stopWhenPromptIdle = false,
+}) {
+  const totalBudgetSeconds = (config.waitChunkSeconds || 90) * (config.maxWaitRounds || 6);
+  const checkStepSeconds =
+    Number(config.earlyReplyCheckSeconds) > 0
+      ? Math.min(Number(config.earlyReplyCheckSeconds), config.waitChunkSeconds || 90)
+      : config.waitChunkSeconds || 90;
+  const maxChecks = Math.max(1, Math.ceil(totalBudgetSeconds / checkStepSeconds));
+  const enableEarlyReplyCheck = Number(config.earlyReplyCheckSeconds) > 0 && firstSendText !== null;
+
+  let latestInfo = null;
+  let waitedChecks = 0;
+  let lastCandidateReply = '';
+  let stableTicks = 0;
+
+  while (waitedChecks < maxChecks) {
+    if (signal?.aborted) {
+      return { cancelled: true, latestInfo };
+    }
+    if (deadlineMs && waitedChecks > 0 && Date.now() >= deadlineMs) {
+      break;
+    }
+
+    const stepTimeout = deadlineMs
+      ? Math.max(1, Math.min(checkStepSeconds, Math.ceil((deadlineMs - Date.now()) / 1000)))
+      : checkStepSeconds;
+
+    waitedChecks++;
+    let waitResult;
+    try {
+      if (waitedChecks === 1 && firstSendText !== null) {
+        waitResult = await hc.send(target, firstSendText, {
+          wait: true,
+          timeoutSeconds: stepTimeout,
+          signal,
+        });
+      } else {
+        waitResult = await hc.wait(target, {
+          timeoutSeconds: stepTimeout,
+          signal,
+        });
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        return { cancelled: true, latestInfo };
+      }
+      throw err;
+    }
+
+    latestInfo = await hc.get(target);
+    const statusState = latestInfo.status?.state || 'idle';
+
+    if (statusState === 'blocked' || statusState === 'error') {
+      return {
+        cancelled: false,
+        latestInfo,
+        statusState,
+        waitedSeconds: waitedChecks * checkStepSeconds,
+      };
+    }
+
+    const effectiveWait = waitResult?.wait || waitResult;
+    const timedOut =
+      effectiveWait?.reason === 'timeout' ||
+      effectiveWait?.ended === false ||
+      statusState === 'working';
+    if (!timedOut || statusState !== 'working') {
+      return {
+        cancelled: false,
+        latestInfo,
+        statusState,
+        waitedSeconds: waitedChecks * checkStepSeconds,
+      };
+    }
+
+    // Queue-wait fast exit: if the prior turn's foreground prompt returned to idle while only
+    // background shells/subagents remain running, stop queueing and dispatch the next message now!
+    if (stopWhenPromptIdle && typeof hc.read === 'function') {
+      try {
+        const snap = await hc.read(target, 30);
+        if (isForegroundPromptIdle(snap?.text || '')) {
+          return {
+            cancelled: false,
+            latestInfo,
+            statusState: 'done',
+            waitedSeconds: waitedChecks * checkStepSeconds,
+          };
+        }
+      } catch {
+        // Ignore transient read error
+      }
+    }
+
+    // Early settled-reply detection: if Chief already printed a full reply (or KYLON_CARD)
+    // and stopped spinning in foreground while background subagents/tasks keep status="working",
+    // deliver the reply immediately instead of blocking until timeout.
+    // Never pass `afterStatusMsg` here: OSC 7501 status-bar text is a live progress label, not a reply.
+    if (enableEarlyReplyCheck && typeof hc.read === 'function') {
+      try {
+        const snap = await hc.read(target, config.readHistoryLines || 200);
+        const screenText = snap?.text || '';
+        const spinnerActive = hasActiveForegroundSpinner(screenText);
+        const isClaude = latestInfo?.status?.app === 'claude-code';
+        const promptIdle = isForegroundPromptIdle(screenText);
+        // For Claude Code, only consider early-settled once its foreground prompt is genuinely idle,
+        // and prefer the full JSONL transcript so 48-row alternate-screen replies aren't truncated.
+        let candidate = '';
+        if (!spinnerActive && (!isClaude || promptIdle)) {
+          if (isClaude) {
+            candidate = await readClaudeTurnReply(latestInfo, {
+              sentText: firstSendText,
+              minTimestampMs: turnStartedMs ? turnStartedMs - 5000 : 0,
+            }).catch(() => '');
+          }
+          if (!candidate) {
+            candidate = extractNewReply({
+              beforeText,
+              afterText: screenText,
+              sentText: firstSendText,
+              beforeStatusMsg: '',
+              afterStatusMsg: '',
+            });
+          }
+        }
+
+        if (!spinnerActive && candidate && candidate.length >= 4) {
+          if (candidate === lastCandidateReply) {
+            stableTicks++;
+          } else {
+            lastCandidateReply = candidate;
+            stableTicks = 1;
+          }
+          const hasCard = extractRichUiDirectives(candidate).cardSpecs.length > 0;
+          const requiredStableTicks = promptIdle || hasCard ? 2 : 3;
+          if (stableTicks >= requiredStableTicks) {
+            return {
+              cancelled: false,
+              earlySettled: true,
+              settledReply: candidate,
+              latestInfo,
+              statusState: 'working',
+              waitedSeconds: waitedChecks * checkStepSeconds,
+            };
+          }
+        } else {
+          lastCandidateReply = '';
+          stableTicks = 0;
+        }
+      } catch {
+        // Ignore transient hc.read failure and continue waiting
+      }
+    }
+  }
+
+  return {
+    cancelled: false,
+    latestInfo,
+    statusState: latestInfo?.status?.state || 'working',
+    waitedSeconds: waitedChecks * checkStepSeconds,
+  };
+}
+
+/**
+ * Forward a human message to the routed herdr-core Chief with preempt-safe FIFO queueing:
+ * - If Kylon preempts Turn 1 with `session/cancel` when Msg 2 arrives, Turn 1 settles immediately
+ *   WITHOUT killing the running `hc` turn, keeping `.state/<target>.json` intact.
+ * - Turn 2 immediately sees `status.state === 'working'`:
+ *     - Normal message (default Queue): marks Msg 2 ⏰, waits for Msg 1 to finish, collects Msg 1's
+ *       reply and marks Msg 1 ✅, then transitions Msg 2 ⏰ -> 👀 -> ✅ and returns both replies.
+ *     - `!now <task>` (Send Now): marks Msg 2 🔥, runs `hc interrupt` to stop Msg 1 right away,
+ *       then runs `<task>` immediately (👀 -> ✅).
+ */
+export async function forwardToChief({
+  userText,
+  parsed,
+  route,
+  config,
+  hc,
+  feedback,
+  signal,
+  stateStore = defaultStateStore,
+  watchStore = defaultWatchStore,
+  watermarkStore = defaultWatermarkStore,
+  spawnWatcher = null,
+}) {
+  const rawTrimmed = String(userText || '').trim();
+  const isNowCommand = /^!now\s+/i.test(rawTrimmed);
+  const cleanPrompt = rawTrimmed.replace(/^!now\s+/i, '').trim();
+
+  let info;
+  try {
+    info = await hc.get(route.target);
+  } catch (err) {
+    if (route.handedOverTo?.threadRootId) {
+      const nextLink = formatThreadLink({
+        workspaceId: parsed?.workspaceId,
+        roomId: parsed?.roomId || route.match?.roomId,
+        threadRootId: route.handedOverTo.threadRootId,
+        label: route.handedOverTo.title || route.handedOverTo.target,
+      });
+      return {
+        text: `会话 \`${route.target}\` 已结束，并已交接给新会话 ${nextLink}。请移步新线程继续对话。`,
+        stopReason: 'end_turn',
+      };
+    }
+    return {
+      text: `本机 herdr-core 中未找到目标会话 \`${route.target}\`（${err.message}）。请确认该 Chief 已启动，或发 \`!status\` 检查。`,
+      stopReason: 'end_turn',
+    };
+  }
+
+  if (info.state !== 'live') {
+    if (route.handedOverTo?.threadRootId) {
+      const nextLink = formatThreadLink({
+        workspaceId: parsed?.workspaceId,
+        roomId: parsed?.roomId || route.match?.roomId,
+        threadRootId: route.handedOverTo.threadRootId,
+        label: route.handedOverTo.title || route.handedOverTo.target,
+      });
+      return {
+        text: `会话 \`${route.target}\` 已结束（state=${info.state}），并已交接给新会话 ${nextLink}。请移步新线程继续对话。`,
+        stopReason: 'end_turn',
+      };
+    }
+    return {
+      text: `目标会话 \`${route.target}\` 当前不是运行状态（state=${info.state}），无法送达消息。`,
+      stopReason: 'end_turn',
+    };
+  }
+
+  // Generic blocked-dialog guard: never throw raw `hc send` JSON error when any CLI session
+  // is paused on an interactive permission/confirmation dialog; show the dialog + 1-tap card.
+  if (info.status?.state === 'blocked' && !isNowCommand) {
+    const blockedSnap =
+      typeof hc.read === 'function'
+        ? await hc.read(route.target, 35).catch(() => ({ text: '' }))
+        : { text: '' };
+    const payload = buildBlockedDialogPayload({
+      target: route.target,
+      info,
+      screenText: blockedSnap?.text || '',
+      hadIncomingMessage: true,
+    });
+    return {
+      text: payload.text,
+      extraCards: [payload.cardSpec],
+      stopReason: 'end_turn',
+    };
+  }
+
+  // Doorbell-only mode: fire-and-forget wakeup
+  if (route.mode === 'doorbell') {
+    await feedback?.markWorking(parsed, rawTrimmed);
+    await hc.send(route.target, cleanPrompt);
+    return {
+      text: `已唤醒 \`${route.target}\`。`,
+      silent: true,
+      stopReason: 'end_turn',
+    };
+  }
+
+  const collectedReplies = [];
+  // Enforce a single wall-clock budget across queue wait + execution so Kylon's 15-min provider_timeout can never fire
+  const maxTotalTurnSeconds = Math.min(Number(config.maxTotalTurnSeconds) || 480, 600);
+  const turnDeadlineMs = Date.now() + maxTotalTurnSeconds * 1000;
+  const saved = await stateStore.read(route.target);
+  let isCurrentlyWorking = info.status?.state === 'working';
+
+  // If Chief's foreground prompt is genuinely idle (`? for shortcuts` with no foreground
+  // spinner — or watch ticket active with no foreground spinner), background tasks alone
+  // should NOT block the user's next message in the ⏰ queue!
+  if (isCurrentlyWorking && !isNowCommand && typeof hc.read === 'function') {
+    try {
+      const snap = await hc.read(route.target, 30);
+      const screenTail = snap?.text || '';
+      const promptIdle = isForegroundPromptIdle(screenTail);
+      const existingWatch = watchStore ? await watchStore.read(route.target) : null;
+      if (
+        promptIdle ||
+        (existingWatch?.reason === 'background_subagent' && !hasActiveForegroundSpinner(screenTail))
+      ) {
+        isCurrentlyWorking = false;
+      }
+    } catch {
+      // Keep conservative queueing if read fails
+    }
+  }
+
+  // Case A: `!now <task>` while Chief is working -> interrupt immediately (🔥)
+  if (isNowCommand && isCurrentlyWorking) {
+    const nowCtx = (await feedback?.markInterrupting(parsed, rawTrimmed)) || parsed;
+    if (saved.inFlight?.ctx) {
+      await feedback?.clearWorking(saved.inFlight.ctx);
+    }
+    await stateStore.clear(route.target);
+    await watchStore?.clear(route.target);
+    await hc.interrupt(route.target);
+    // Briefly wait for Chief to finish unwinding the interrupted turn before sending the new prompt
+    await hc.wait(route.target, { timeoutSeconds: 15, signal }).catch(() => {});
+    parsed = nowCtx;
+    info = await hc.get(route.target);
+  } else if (isCurrentlyWorking) {
+    // Case B: Normal message while Chief is busy -> TRUE QUEUE (⏰), let in-flight turn finish!
+    const queuedCtx = (await feedback?.markQueued(parsed, rawTrimmed)) || parsed;
+    parsed = queuedCtx;
+
+    // Persist this queued item in case a 3rd message arrives and preempts Turn 2 too
+    const nextQueue = [...saved.queue];
+    if (!nextQueue.some((q) => q.ctx?.triggerMessageId && q.ctx.triggerMessageId === queuedCtx?.triggerMessageId)) {
+      nextQueue.push({ prompt: cleanPrompt, rawText: rawTrimmed, ctx: queuedCtx });
+    }
+    await stateStore.write(route.target, { inFlight: saved.inFlight, queue: nextQueue });
+
+    // Cap queue wait to <= 3 min (and <= half of total turn budget) AND exit immediately if foreground prompt idles
+    const queueBudgetSeconds = Math.min(180, Math.max(30, Math.floor((turnDeadlineMs - Date.now()) / 2000)));
+    const waitInFlight = await waitUntilIdleOrBlocked({
+      target: route.target,
+      config: {
+        ...config,
+        maxWaitRounds: Math.min(config.maxWaitRounds || 6, 3),
+      },
+      hc,
+      signal,
+      deadlineMs: Date.now() + queueBudgetSeconds * 1000,
+      stopWhenPromptIdle: true,
+    });
+
+    if (waitInFlight.cancelled) {
+      // Preempted by a 3rd message — keep inFlight & queue intact for the next turn!
+      return { text: '', silent: true, stopReason: 'cancelled' };
+    }
+
+    // Recover and complete the finished in-flight turn ONLY if it actually finished
+    // (never grab a half-finished mid-tool sentence when queue wait hits its 3-min cap while still working)
+    const latestState = await stateStore.read(route.target);
+    if (latestState.inFlight && waitInFlight.statusState !== 'working') {
+      const doneSnap = await hc.read(route.target, config.readHistoryLines);
+      const claudePrev = await readClaudeTurnReply(waitInFlight.latestInfo || info, {
+        sentText: latestState.inFlight.sentText || '',
+        minTimestampMs: (latestState.inFlight.startedAt || 0) - 5000,
+      }).catch(() => '');
+      const prevReply =
+        claudePrev ||
+        extractNewReply({
+          beforeText: latestState.inFlight.beforeText || '',
+          afterText: doneSnap.text || '',
+          sentText: latestState.inFlight.sentText || '',
+          beforeStatusMsg: latestState.inFlight.beforeStatusMsg || '',
+          afterStatusMsg: waitInFlight.latestInfo?.status?.msg || '',
+        });
+      await feedback?.markDone(latestState.inFlight.ctx);
+      if (prevReply) {
+        collectedReplies.push({ label: '上一条已完成', text: prevReply });
+      }
+      await stateStore.write(route.target, { inFlight: null, queue: latestState.queue });
+    }
+
+    if (waitInFlight.statusState === 'blocked') {
+      const blockedSnap = await hc.read(route.target, 35).catch(() => ({ text: '' }));
+      const payload = buildBlockedDialogPayload({
+        target: route.target,
+        info: waitInFlight.latestInfo || info,
+        screenText: blockedSnap?.text || '',
+        hadIncomingMessage: true,
+      });
+      return {
+        text: payload.text,
+        extraCards: [payload.cardSpec],
+        stopReason: 'end_turn',
+      };
+    }
+
+    // Drain any earlier queued messages before running the current one
+    const afterPrev = await stateStore.read(route.target);
+    const itemsToRun = afterPrev.queue.length > 0
+      ? afterPrev.queue
+      : [{ prompt: cleanPrompt, rawText: rawTrimmed, ctx: parsed }];
+
+    for (let idx = 0; idx < itemsToRun.length; idx++) {
+      const item = itemsToRun[idx];
+      const remainingQueue = itemsToRun.slice(idx + 1);
+      const runResult = await executeSingleTurn({
+        prompt: item.prompt,
+        rawText: item.rawText,
+        ctx: item.ctx,
+        remainingQueue,
+        route,
+        config,
+        hc,
+        feedback,
+        signal,
+        stateStore,
+        watchStore,
+        watermarkStore,
+        spawnWatcher,
+        deadlineMs: turnDeadlineMs,
+      });
+
+      if (runResult.cancelled) {
+        return { text: '', silent: true, stopReason: 'cancelled' };
+      }
+      if (runResult.blockedText) {
+        return {
+          text: runResult.blockedText,
+          ...(runResult.blockedCard ? { extraCards: [runResult.blockedCard] } : {}),
+          stopReason: 'end_turn',
+        };
+      }
+      collectedReplies.push({
+        label: idx === itemsToRun.length - 1 ? '本条回复' : `排队第 ${idx + 1} 条`,
+        text: runResult.text,
+      });
+    }
+
+    await stateStore.clear(route.target);
+    const combined =
+      collectedReplies.length === 1
+        ? collectedReplies[0].text
+        : collectedReplies.map((r) => `【${r.label}】\n${r.text}`).join('\n\n');
+
+    return { text: combined, stopReason: 'end_turn' };
+  } else if (saved.inFlight) {
+    // Edge case: Chief finished Msg 1 right between Turn 1 cancel and Turn 2 start!
+    const doneSnap = await hc.read(route.target, config.readHistoryLines);
+    const claudePrev = await readClaudeTurnReply(info, {
+      sentText: saved.inFlight.sentText || '',
+      minTimestampMs: (saved.inFlight.startedAt || 0) - 5000,
+    }).catch(() => '');
+    const prevReply =
+      claudePrev ||
+      extractNewReply({
+        beforeText: saved.inFlight.beforeText || '',
+        afterText: doneSnap.text || '',
+        sentText: saved.inFlight.sentText || '',
+        beforeStatusMsg: saved.inFlight.beforeStatusMsg || '',
+        afterStatusMsg: info.status?.msg || '',
+      });
+    await feedback?.markDone(saved.inFlight.ctx);
+    if (prevReply) {
+      collectedReplies.push({ label: '上一条已完成', text: prevReply });
+    }
+    await stateStore.write(route.target, { inFlight: null, queue: saved.queue });
+  }
+
+  // Normal immediate execution path (Chief is idle/done)
+  const runResult = await executeSingleTurn({
+    prompt: cleanPrompt,
+    rawText: rawTrimmed,
+    ctx: parsed,
+    remainingQueue: [],
+    route,
+    config,
+    hc,
+    feedback,
+    signal,
+    stateStore,
+    watchStore,
+    watermarkStore,
+    spawnWatcher,
+    deadlineMs: turnDeadlineMs,
+  });
+
+  if (runResult.cancelled) {
+    return { text: '', silent: true, stopReason: 'cancelled' };
+  }
+  if (runResult.blockedText) {
+    return {
+      text: runResult.blockedText,
+      ...(runResult.blockedCard ? { extraCards: [runResult.blockedCard] } : {}),
+      stopReason: 'end_turn',
+    };
+  }
+
+  await stateStore.clear(route.target);
+  collectedReplies.push({ label: '本条回复', text: runResult.text });
+
+  const combined =
+    collectedReplies.length === 1
+      ? collectedReplies[0].text
+      : collectedReplies.map((r) => `【${r.label}】\n${r.text}`).join('\n\n');
+
+  return { text: combined, stopReason: 'end_turn' };
+}
+
+async function executeSingleTurn({
+  prompt,
+  rawText,
+  ctx,
+  remainingQueue,
+  route,
+  config,
+  hc,
+  feedback,
+  signal,
+  stateStore,
+  watchStore = defaultWatchStore,
+  watermarkStore = defaultWatermarkStore,
+  spawnWatcher = null,
+  deadlineMs = null,
+}) {
+  // Clear any prior background watch ticket so herdr-watchd never races this live turn
+  await watchStore?.clear(route.target);
+
+  // Lazy context-handoff injection: arm on the first turn after `!switch`
+  const activePendingHandoff =
+    route?.pendingHandoff &&
+    route.pendingHandoff.handoffFile &&
+    route.pendingHandoff.toTarget === route.target
+      ? route.pendingHandoff
+      : null;
+  const effectivePrompt = activePendingHandoff
+    ? formatLazyHandoffPrompt({ pendingHandoff: activePendingHandoff, userPrompt: prompt })
+    : prompt;
+  const consumePendingHandoff = async () => {
+    if (!activePendingHandoff) return;
+    route.pendingHandoff = null;
+    if (config?.configPath) {
+      await clearRoutePendingHandoff(config.configPath, {
+        roomId: ctx?.roomId || route.match?.roomId,
+        threadRootId: ctx?.threadRootId || route.match?.threadRootId || null,
+        expectedTarget: route.target,
+      }).catch(() => {});
+    }
+  };
+
+  const beforeInfo = await hc.get(route.target);
+  const beforeSnap = await hc.read(route.target, config.readHistoryLines);
+  const beforeText = beforeSnap.text || '';
+  const beforeStatusMsg = beforeInfo.status?.msg || '';
+
+  await watermarkStore
+    ?.markLiveTurnStart(route.target, {
+      pid: process.pid,
+      turn: beforeInfo?.turn,
+      statusMs: beforeInfo?.status_ms,
+    })
+    .catch(() => {});
+
+  const workingCtx = (await feedback?.markWorking(ctx, rawText)) || ctx;
+
+  const turnStartedMs = Date.now();
+  await stateStore.write(route.target, {
+    inFlight: {
+      ctx: workingCtx,
+      sentText: effectivePrompt,
+      beforeText,
+      beforeStatusMsg,
+      startedAt: turnStartedMs,
+    },
+    queue: remainingQueue,
+  });
+
+  let interruptedByWatcher = false;
+  const watcher = feedback?.startActiveQueueWatcher(workingCtx, {
+    onInterrupt: async () => {
+      interruptedByWatcher = true;
+      await hc.interrupt(route.target).catch(() => {});
+    },
+  });
+
+  let outcome;
+  try {
+    outcome = await waitUntilIdleOrBlocked({
+      target: route.target,
+      config,
+      hc,
+      signal,
+      firstSendText: effectivePrompt,
+      beforeText,
+      beforeStatusMsg,
+      deadlineMs,
+      turnStartedMs,
+    });
+  } finally {
+    watcher?.stop();
+  }
+
+  if (outcome.cancelled) {
+    // Prompt was already sent to hc before preemption; consume handoff so the queued follow-up won't re-inject it
+    await consumePendingHandoff();
+    // Do NOT interrupt hc or clear inFlight — the preempting next turn will wait for it & recover it!
+    return { cancelled: true };
+  }
+
+  if (interruptedByWatcher) {
+    await consumePendingHandoff();
+    await watermarkStore?.clearLiveLease(route.target).catch(() => {});
+    await feedback?.markDone(workingCtx);
+    return {
+      cancelled: false,
+      text: `已按你的中途指令中断 \`${route.target}\` 本轮执行，正在切到下一条消息。`,
+    };
+  }
+
+  if (outcome.statusState === 'blocked') {
+    await watermarkStore?.clearLiveLease(route.target).catch(() => {});
+    const blockedSnap = await hc.read(route.target, 35).catch(() => ({ text: '' }));
+    const payload = buildBlockedDialogPayload({
+      target: route.target,
+      info: outcome.latestInfo || beforeInfo,
+      screenText: blockedSnap?.text || '',
+      hadIncomingMessage: false,
+    });
+    return {
+      cancelled: false,
+      blockedText: payload.text,
+      blockedCard: payload.cardSpec,
+    };
+  }
+
+  // Case 1: Chief finished writing its reply while background subagents/tasks stay running!
+  if (outcome.earlySettled && outcome.settledReply) {
+    await consumePendingHandoff();
+    const watchTicket = {
+      hcBin: config.hcBin,
+      target: route.target,
+      roomId: ctx?.roomId || '',
+      threadRootId: ctx?.threadRootId || '',
+      beforeText,
+      beforeStatusMsg,
+      sentText: effectivePrompt,
+      lastDeliveredText: outcome.settledReply,
+      expectedTurn: beforeInfo?.turn,
+      readHistoryLines: config.readHistoryLines || 200,
+      reason: 'background_subagent',
+      createdAt: new Date().toISOString(),
+    };
+    await watchStore?.write(route.target, watchTicket);
+    await watermarkStore
+      ?.markDelivered(route.target, {
+        turn: outcome.latestInfo?.turn,
+        statusMs: outcome.latestInfo?.status_ms,
+        deliveredReply: outcome.settledReply,
+      })
+      .catch(() => {});
+    if (typeof spawnWatcher === 'function') {
+      await spawnWatcher(watchTicket).catch(() => {});
+    }
+    await feedback?.markDone(workingCtx);
+    return {
+      cancelled: false,
+      text: outcome.settledReply,
+    };
+  }
+
+  // Case 2: Foreground work genuinely exceeded the full synchronous ACP window
+  if (outcome.statusState === 'working') {
+    await consumePendingHandoff();
+    await watermarkStore?.clearLiveLease(route.target).catch(() => {});
+    const watchTicket = {
+      hcBin: config.hcBin,
+      target: route.target,
+      roomId: ctx?.roomId || '',
+      threadRootId: ctx?.threadRootId || '',
+      beforeText,
+      beforeStatusMsg,
+      sentText: effectivePrompt,
+      lastDeliveredText: '',
+      expectedTurn: beforeInfo?.turn,
+      readHistoryLines: config.readHistoryLines || 200,
+      reason: 'timeout',
+      createdAt: new Date().toISOString(),
+    };
+    await watchStore?.write(route.target, watchTicket);
+    if (typeof spawnWatcher === 'function') {
+      await spawnWatcher(watchTicket).catch(() => {});
+    }
+    return {
+      cancelled: false,
+      text: config.tagReplies
+        ? '仍在后台处理中，有进展或完成后会自动发回本线程。'
+        : `\`${route.target}\` 仍在后台处理中，有进展或完成后会自动发回本线程。`,
+    };
+  }
+
+  await consumePendingHandoff();
+
+  const afterSnap = await hc.read(route.target, config.readHistoryLines);
+  const claudeReply = await readClaudeTurnReply(outcome.latestInfo || beforeInfo, {
+    sentText: effectivePrompt,
+    minTimestampMs: turnStartedMs - 5000,
+  }).catch(() => '');
+  const reply =
+    claudeReply ||
+    extractNewReply({
+      beforeText,
+      afterText: afterSnap.text || '',
+      sentText: effectivePrompt,
+      beforeStatusMsg,
+      afterStatusMsg: outcome.latestInfo?.status?.msg || '',
+    });
+
+  await watermarkStore
+    ?.markDelivered(route.target, {
+      turn: outcome.latestInfo?.turn,
+      statusMs: outcome.latestInfo?.status_ms,
+      screenText: afterSnap.text || '',
+      deliveredReply: reply,
+    })
+    .catch(() => {});
+
+  await feedback?.markDone(workingCtx);
+
+  return {
+    cancelled: false,
+    text: reply || `\`${route.target}\` 已完成处理（turn ${outcome.latestInfo?.turn ?? '?'}），可发 \`!screen\` 查看完整终端输出。`,
+  };
+}

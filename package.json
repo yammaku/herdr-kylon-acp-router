@@ -1,0 +1,15 @@
+{
+  "name": "herdr-kylon-acp-router",
+  "version": "0.1.0",
+  "description": "Zero-LLM ACP bridge connecting Kylon rooms and threads to local herdr-core (hc) CLI coding agent sessions (Antigravity, Claude Code, Codex).",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "herdr-acp-router": "./bin/herdr-acp-router.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/herdr-acp-router.mjs",
+    "test": "tmp=$(mktemp -d /tmp/herdr-acp-test-XXXXXX); trap 'rm -rf \"$tmp\"' EXIT; HERDR_DATA_DIR=\"$tmp\" node --test --test-concurrency=1 test/*.test.mjs",
+    "smoke": "node ./scripts/live-smoke.mjs"
+  }
+}

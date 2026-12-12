@@ -1,0 +1,75 @@
+{
+  "hcBin": "hc",
+  "kylonBin": "kylon",
+  "defaultMode": "reply",
+  "waitChunkSeconds": 90,
+  "maxWaitRounds": 6,
+  "earlyReplyCheckSeconds": 5,
+  "readHistoryLines": 200,
+  "statusReactions": true,
+  "tagReplies": true,
+  "queuePollIntervalMs": 2500,
+  "icons": {
+    "working": "eyes",
+    "queued": "alarm",
+    "done": "white_check",
+    "interrupting": "fire"
+  },
+  "stripMentions": [
+    "@Coding Chief"
+  ],
+  "allowedUserIds": [
+    "<YOUR_KYLON_USER_ID>"
+  ],
+  "spawnPresets": {
+    "agy": {
+      "label": "Antigravity (agy)",
+      "cmd": [
+        "agy",
+        "--dangerously-skip-permissions"
+      ],
+      "taskFlag": "-i"
+    },
+    "claude": {
+      "label": "Claude Code",
+      "cmd": [
+        "claude",
+        "--dangerously-skip-permissions"
+      ],
+      "taskPositional": true
+    },
+    "codex": {
+      "label": "Codex",
+      "cmd": [
+        "codex",
+        "--no-daemon"
+      ],
+      "taskPositional": true
+    }
+  },
+  "projects": [
+    {
+      "roomId": "<YOUR_PROJECT_ROOM_ID>",
+      "roomName": "my-project-coding",
+      "repoPath": "/path/to/your/repo",
+      "defaultPreset": "agy",
+      "autoAttachNamedSessions": true,
+      "description": "Project coding lobby"
+    }
+  ],
+  "routes": [
+    {
+      "id": "my-project-chief1",
+      "match": {
+        "roomId": "<YOUR_PROJECT_ROOM_ID>",
+        "roomName": "my-project-coding",
+        "threadRootId": "<YOUR_THREAD_ROOT_ID>"
+      },
+      "target": "chief1",
+      "title": "chief1 — my-project",
+      "mode": "reply",
+      "description": "Dedicated session thread for chief1"
+    }
+  ],
+  "fallbackTarget": null
+}

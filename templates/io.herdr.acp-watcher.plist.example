@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.herdr.acp-watcher</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/node</string>
+    <string>/path/to/herdr-kylon-acp-router/bin/herdr-watchd.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/herdr-kylon-acp-router</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/YOUR_USER/.local/bin:/Users/YOUR_USER/.kylon/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>HOME</key>
+    <string>/Users/YOUR_USER</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/path/to/herdr-kylon-acp-router/logs/watchd.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/herdr-kylon-acp-router/logs/watchd.stderr.log</string>
+</dict>
+</plist>

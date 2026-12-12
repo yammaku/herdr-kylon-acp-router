@@ -1,0 +1,420 @@
+import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const DEFAULT_CLAUDE_PROJECTS_ROOT = join(homedir(), '.claude', 'projects');
+const DEFAULT_CLAUDE_SESSIONS_ROOT = join(homedir(), '.claude', 'sessions');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * True when an `hc get` info object represents a Claude Code session.
+ */
+export function isClaudeCodeSession(info) {
+  if (!info || typeof info !== 'object') return false;
+  if (info.status?.app === 'claude-code' || info.agent === 'claude-code') {
+    return true;
+  }
+  const argvs = [
+    ...(Array.isArray(info.argv) ? info.argv : []),
+    ...(Array.isArray(info.foreground?.argv) ? info.foreground.argv : []),
+  ];
+  return argvs.some((a) => typeof a === 'string' && /(?:^|\/)claude$/i.test(a));
+}
+
+/**
+ * Claude Code stores project transcripts under `~/.claude/projects/<encoded-cwd>/`,
+ * replacing `/` and `.` (any non-alphanumeric/hyphen char) with `-`.
+ */
+export function encodeClaudeProjectDir(cwd) {
+  const s = String(cwd || '').trim();
+  if (!s) return '';
+  return s.replace(/[^A-Za-z0-9-]/g, '-');
+}
+
+/**
+ * Extract an explicit session UUID from Claude Code CLI arguments (`--resume` / `--session-id`).
+ */
+export function extractClaudeSessionId(info) {
+  const lists = [info?.foreground?.argv, info?.argv].filter(Array.isArray);
+  for (const argv of lists) {
+    for (let i = 0; i < argv.length - 1; i++) {
+      const flag = String(argv[i] || '');
+      if (flag === '--resume' || flag === '--session-id' || flag === '-r') {
+        const val = String(argv[i + 1] || '').trim();
+        if (UUID_RE.test(val)) return val;
+      }
+      const eqMatch = flag.match(/^--(?:resume|session-id)=([0-9a-f-]{36})$/i);
+      if (eqMatch && UUID_RE.test(eqMatch[1])) return eqMatch[1];
+    }
+  }
+  return null;
+}
+
+/**
+ * Read up to `maxBytes` from the end of a file without loading multi-hundred-MB JSONL files.
+ */
+async function readTailBytes(filePath, maxBytes) {
+  const fh = await open(filePath, 'r');
+  try {
+    const st = await fh.stat();
+    const size = st.size;
+    if (size === 0) return { text: '', truncated: false };
+    const toRead = Math.min(size, maxBytes);
+    const offset = size - toRead;
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+    const raw = buf.subarray(0, bytesRead).toString('utf8');
+    // If we started mid-line, drop the first incomplete line
+    const text = offset > 0 ? raw.slice(raw.indexOf('\n') + 1) : raw;
+    return { text, truncated: offset > 0 };
+  } finally {
+    await fh.close();
+  }
+}
+
+function extractUserRecordText(record) {
+  if (!record || record.isMeta) return '';
+  // When a human sends a message while Claude Code is mid-turn, Claude Code logs it as a
+  // `queued_command` attachment rather than a standalone `type: "user"` message.
+  if (
+    record.type === 'attachment' &&
+    record.attachment?.type === 'queued_command' &&
+    typeof record.attachment.prompt === 'string'
+  ) {
+    return record.attachment.prompt.trim();
+  }
+  if (record.type !== 'user') return '';
+  const content = record.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    const texts = [];
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        texts.push(block.text.trim());
+      }
+    }
+    return texts.join('\n').trim();
+  }
+  return '';
+}
+
+function extractAssistantRecordText(record) {
+  if (!record || record.type !== 'assistant') return '';
+  const content = record.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    const texts = [];
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        texts.push(block.text.trim());
+      }
+    }
+    return texts.join('\n\n').trim();
+  }
+  return '';
+}
+
+function normalizeForMatch(text) {
+  return String(text || '').replace(/\s+/g, '');
+}
+
+/**
+ * Parse a Claude Code JSONL tail string and extract the assistant prose for the target turn.
+ * Skips JSON.parse on giant base64 image `tool_result` lines so scanning multi-MB tails stays <10ms.
+ */
+export function parseClaudeTranscriptTail(tailText, { sentText = '', minTimestampMs = 0 } = {}) {
+  const lines = String(tailText || '').split('\n');
+  const records = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== '{') continue;
+    // Fast skip for huge base64 image tool_result/attachment lines (>128 KiB) that never hold human/assistant prose
+    if (
+      trimmed.length > 131072 &&
+      !trimmed.includes('"type":"assistant"') &&
+      !trimmed.includes('"queued_command"')
+    ) {
+      continue;
+    }
+    try {
+      records.push(JSON.parse(trimmed));
+    } catch {
+      // Skip malformed partial lines
+    }
+  }
+  if (records.length === 0) return { foundUserTurn: false, reply: '', latestTimestampMs: 0 };
+
+  const sentCompact = normalizeForMatch(sentText);
+
+  // Locate the anchor human user message
+  let userIdx = -1;
+  if (sentCompact) {
+    const prefix = sentCompact.slice(0, Math.min(32, sentCompact.length));
+    for (let i = records.length - 1; i >= 0; i--) {
+      const userText = extractUserRecordText(records[i]);
+      if (!userText) continue;
+      const uCompact = normalizeForMatch(userText);
+      if (
+        uCompact === sentCompact ||
+        (prefix.length >= 8 && (uCompact.startsWith(prefix) || sentCompact.startsWith(uCompact.slice(0, Math.min(32, uCompact.length)))))
+      ) {
+        userIdx = i;
+        break;
+      }
+    }
+  }
+
+  // Fallback for `!last` or async wakeups without `sentText`: pick the latest real human user message
+  if (userIdx === -1 && !sentCompact) {
+    for (let i = records.length - 1; i >= 0; i--) {
+      const userText = extractUserRecordText(records[i]);
+      if (userText) {
+        userIdx = i;
+        break;
+      }
+    }
+  }
+
+  // Fallback when many base64 screenshots pushed the `user` record beyond the tail window:
+  // 1. If `minTimestampMs > 0` (live turn), collect all assistant text emitted since `minTimestampMs`.
+  // 2. Otherwise (e.g. `!last`), collect the latest assistant text record (verifying `last-prompt` matches if `sentCompact` given).
+  if (userIdx === -1) {
+    const fallbackOrder = [];
+    const fallbackByKey = new Map();
+    let latestTimestampMs = 0;
+
+    if (minTimestampMs > 0) {
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
+        if (Number.isFinite(ts) && ts > latestTimestampMs) latestTimestampMs = ts;
+        if (!Number.isFinite(ts) || ts < minTimestampMs) continue;
+        const text = extractAssistantRecordText(rec);
+        if (!text) continue;
+        const key = rec.message?.id || `idx_${i}`;
+        if (!fallbackByKey.has(key)) fallbackOrder.push(key);
+        fallbackByKey.set(key, text);
+      }
+      const reply = fallbackOrder.map((k) => fallbackByKey.get(k)).filter(Boolean).join('\n\n').trim();
+      if (reply) {
+        return { foundUserTurn: true, reply, latestTimestampMs };
+      }
+    }
+
+    // Check if tail has a matching `last-prompt` (or no `sentText` constraint) and take the final assistant prose
+    let lastPromptOk = !sentCompact;
+    if (sentCompact) {
+      const prefix = sentCompact.slice(0, Math.min(24, sentCompact.length));
+      for (let i = records.length - 1; i >= 0; i--) {
+        if (records[i]?.type === 'last-prompt' && typeof records[i].lastPrompt === 'string') {
+          const lpCompact = normalizeForMatch(records[i].lastPrompt);
+          if (lpCompact === sentCompact || (prefix.length >= 8 && lpCompact.startsWith(prefix))) {
+            lastPromptOk = true;
+          }
+          break;
+        }
+      }
+    }
+
+    if (lastPromptOk) {
+      for (let i = records.length - 1; i >= 0; i--) {
+        const rec = records[i];
+        const text = extractAssistantRecordText(rec);
+        if (text) {
+          const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
+          return {
+            foundUserTurn: true,
+            reply: text,
+            latestTimestampMs: Number.isFinite(ts) ? ts : 0,
+          };
+        }
+      }
+    }
+
+    return { foundUserTurn: false, reply: '', latestTimestampMs: 0 };
+  }
+
+  // Collect assistant text messages after `userIdx`, deduplicating repeated chunks with the same message.id
+  const assistantOrder = [];
+  const assistantByKey = new Map();
+  let latestTimestampMs = 0;
+
+  for (let i = userIdx + 1; i < records.length; i++) {
+    const rec = records[i];
+    const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
+    if (Number.isFinite(ts) && ts > latestTimestampMs) {
+      latestTimestampMs = ts;
+    }
+    const text = extractAssistantRecordText(rec);
+    if (!text) continue;
+    if (minTimestampMs > 0 && Number.isFinite(ts) && ts > 0 && ts < minTimestampMs) {
+      continue;
+    }
+    const key = rec.message?.id || `idx_${i}`;
+    if (!assistantByKey.has(key)) {
+      assistantOrder.push(key);
+    }
+    assistantByKey.set(key, text);
+  }
+
+  const parts = assistantOrder.map((k) => assistantByKey.get(k)).filter(Boolean);
+  return {
+    foundUserTurn: true,
+    reply: parts.join('\n\n').trim(),
+    latestTimestampMs,
+  };
+}
+
+/**
+ * Read the live active session UUID for a running Claude Code PID from
+ * `~/.claude/sessions/<pid>.json`. When a session is forked, branched, or copied
+ * across accounts in-place (`Copy to <account> and continue`), this file reflects
+ * the real active `sessionId` even though `hc`'s launch `argv` still shows the old `--resume` UUID.
+ */
+export async function readLiveClaudePidSessionId(
+  info,
+  { sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT } = {}
+) {
+  const pidCandidates = [info?.foreground?.pid, info?.pid]
+    .map((v) => Number(v))
+    .filter((n) => Number.isInteger(n) && n > 1);
+  const seen = new Set();
+  for (const pid of pidCandidates) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    try {
+      const raw = await readFile(join(sessionsRoot, `${pid}.json`), 'utf8');
+      const data = JSON.parse(raw);
+      if (data?.pid && Number(data.pid) !== pid) continue;
+      const sid = String(data?.sessionId || '').trim();
+      if (UUID_RE.test(sid)) return sid;
+    } catch {
+      // Missing or unreadable PID metadata — fall through
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the active JSONL transcript file for a Claude Code session.
+ */
+export async function resolveClaudeTranscriptPath(
+  info,
+  {
+    sentText = '',
+    projectsRoot = DEFAULT_CLAUDE_PROJECTS_ROOT,
+    sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT,
+  } = {}
+) {
+  const cwd = info?.cwd || info?.foreground?.cwd || '';
+  const encoded = encodeClaudeProjectDir(cwd);
+  if (!encoded) return null;
+  const projectDir = join(projectsRoot, encoded);
+
+  // 0. Live PID session metadata (`~/.claude/sessions/<pid>.json`) — authoritative when a
+  //    running session was copied/forked/branched/cleared after launch so `argv --resume` is stale.
+  const livePidSessionId = await readLiveClaudePidSessionId(info, { sessionsRoot });
+  if (livePidSessionId) {
+    const livePath = join(projectDir, `${livePidSessionId}.jsonl`);
+    try {
+      const st = await stat(livePath);
+      if (st.isFile()) return livePath;
+    } catch {
+      // Fall through to argv UUID / mtime scan
+    }
+  }
+
+  // 1. Direct UUID from `--resume` / `--session-id`
+  const explicitId = extractClaudeSessionId(info);
+  if (explicitId) {
+    const directPath = join(projectDir, `${explicitId}.jsonl`);
+    try {
+      const st = await stat(directPath);
+      if (st.isFile()) return directPath;
+    } catch {
+      // Fall through to mtime scan
+    }
+  }
+
+  // 2. Scan recent JSONL files in the project directory (for freshly spawned sessions without `--resume`)
+  let entries;
+  try {
+    entries = await readdir(projectDir);
+  } catch {
+    return null;
+  }
+
+  const candidates = [];
+  for (const name of entries) {
+    if (!name.endsWith('.jsonl')) continue;
+    const fp = join(projectDir, name);
+    try {
+      const st = await stat(fp);
+      if (st.isFile()) candidates.push({ fp, mtimeMs: st.mtimeMs });
+    } catch {
+      // Ignore vanished files
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const top = candidates.slice(0, 6);
+  if (top.length === 0) return null;
+
+  const targetName = String(info?.name || '').trim();
+  for (const c of top) {
+    try {
+      const { text } = await readTailBytes(c.fp, 256 * 1024);
+      if (sentText) {
+        const parsed = parseClaudeTranscriptTail(text, { sentText });
+        if (parsed.foundUserTurn) return c.fp;
+      } else if (targetName && text.includes(`"${targetName}"`)) {
+        return c.fp;
+      }
+    } catch {
+      // Ignore unreadable files
+    }
+  }
+
+  // Last resort: if status_ms is fresh and matches the newest transcript's mtime closely
+  if (typeof info?.status_ms === 'number' && Math.abs(top[0].mtimeMs - info.status_ms) <= 15_000) {
+    return top[0].fp;
+  }
+  return null;
+}
+
+/**
+ * Read the complete, unwrapped, sidebar-free reply for a Claude Code session directly
+ * from its local JSONL transcript. Returns empty string if unavailable so callers fall back
+ * cleanly to `hc read`.
+ */
+export async function readClaudeTurnReply(
+  info,
+  {
+    sentText = '',
+    minTimestampMs = 0,
+    projectsRoot = DEFAULT_CLAUDE_PROJECTS_ROOT,
+    sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT,
+  } = {}
+) {
+  if (!isClaudeCodeSession(info)) return '';
+  const transcriptPath = await resolveClaudeTranscriptPath(info, {
+    sentText,
+    projectsRoot,
+    sessionsRoot,
+  });
+  if (!transcriptPath) return '';
+
+  // Try 512 KiB tail first (fast <3ms); expand up to 16 MiB when a turn reads multiple base64 screenshots
+  for (const windowBytes of [512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024]) {
+    try {
+      const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
+      const parsed = parseClaudeTranscriptTail(text, { sentText, minTimestampMs });
+      if (parsed.foundUserTurn && parsed.reply) {
+        return parsed.reply;
+      }
+      if (!truncated) break;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
