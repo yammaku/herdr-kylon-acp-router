@@ -205,6 +205,27 @@ export function extractAsyncDeliveryTrigger(rawPromptText) {
   };
 }
 
+const MAX_THREAD_MSG_CHARS = 12000;
+
+function splitThreadMsgChunks(text, maxChars = MAX_THREAD_MSG_CHARS) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+  const chunks = [];
+  let remaining = clean;
+  while (remaining.length > maxChars) {
+    const win = remaining.slice(0, maxChars);
+    let cut = win.lastIndexOf('\n\n');
+    if (cut < Math.floor(maxChars * 0.45)) cut = win.lastIndexOf('\n');
+    if (cut < Math.floor(maxChars * 0.45)) cut = maxChars;
+    const piece = remaining.slice(0, cut).trimEnd();
+    if (piece) chunks.push(piece);
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 function formatDeliveredThreadMessage(manifest, warnings = []) {
   const target = String(manifest.target || 'chief').trim();
   const title = String(manifest.title || '').trim();
@@ -304,53 +325,60 @@ export async function tryHandleVerifiedAsyncDelivery({
 
     // 2. Post the main message + inline attachments into the Session Thread (`--notify-only` avoids loops)
     const msgText = formatDeliveredThreadMessage(effectiveManifest, uploadWarnings);
+    const msgChunks = splitThreadMsgChunks(msgText, MAX_THREAD_MSG_CHARS);
 
     if (threadRootId) {
-      const msgArgs = [
-        'workspace',
-        'thread',
-        'msg',
-        '--scope-workspace',
-        workspaceId,
-        '--scope-room',
-        roomId,
-        '--root',
-        threadRootId,
-        '--text',
-        msgText,
-        '--notify-only',
-        '--json',
-      ];
-      if (uploadedIds.length > 0) {
-        msgArgs.push('--file-ids', uploadedIds.join(','));
+      for (let i = 0; i < msgChunks.length; i++) {
+        const chunkBody = msgChunks.length > 1 && i > 0 ? `（续 ${i + 1}/${msgChunks.length}）\n${msgChunks[i]}` : msgChunks[i];
+        const msgArgs = [
+          'workspace',
+          'thread',
+          'msg',
+          '--scope-workspace',
+          workspaceId,
+          '--scope-room',
+          roomId,
+          '--root',
+          threadRootId,
+          '--text',
+          chunkBody,
+          '--notify-only',
+          '--json',
+        ];
+        if (i === 0 && uploadedIds.length > 0) {
+          msgArgs.push('--file-ids', uploadedIds.join(','));
+        }
+        if (i === 0 && effectiveManifest.urgent && effectiveManifest.mentionUserId) {
+          msgArgs.push('--mentions', effectiveManifest.mentionUserId);
+        }
+        await exec(kylonBin, msgArgs, { timeoutMs: 30000 });
+        postedMessage = true;
       }
-      if (effectiveManifest.urgent && effectiveManifest.mentionUserId) {
-        msgArgs.push('--mentions', effectiveManifest.mentionUserId);
-      }
-      await exec(kylonBin, msgArgs, { timeoutMs: 30000 });
-      postedMessage = true;
       logger(
-        `async delivery posted thread msg eventId=${trigger.eventId} thread=${threadRootId} files=${uploadedIds.length} urgent=${manifest.urgent}`
+        `async delivery posted thread msg eventId=${trigger.eventId} thread=${threadRootId} chunks=${msgChunks.length} files=${uploadedIds.length} urgent=${manifest.urgent}`
       );
     } else {
       // Room-level fallback if no threadRootId was provided
-      const msgArgs = [
-        'workspace',
-        'message',
-        'send',
-        '--scope-workspace',
-        workspaceId,
-        '--scope-room',
-        roomId,
-        '--text',
-        msgText,
-      ];
-      if (uploadedIds.length > 0) {
-        msgArgs.push('--file-ids', uploadedIds.join(','));
+      for (let i = 0; i < msgChunks.length; i++) {
+        const chunkBody = msgChunks.length > 1 && i > 0 ? `（续 ${i + 1}/${msgChunks.length}）\n${msgChunks[i]}` : msgChunks[i];
+        const msgArgs = [
+          'workspace',
+          'message',
+          'send',
+          '--scope-workspace',
+          workspaceId,
+          '--scope-room',
+          roomId,
+          '--text',
+          chunkBody,
+        ];
+        if (i === 0 && uploadedIds.length > 0) {
+          msgArgs.push('--file-ids', uploadedIds.join(','));
+        }
+        await exec(kylonBin, msgArgs, { timeoutMs: 30000 });
+        postedMessage = true;
       }
-      await exec(kylonBin, msgArgs, { timeoutMs: 30000 });
-      postedMessage = true;
-      logger(`async delivery posted room msg eventId=${trigger.eventId} room=${roomId} files=${uploadedIds.length}`);
+      logger(`async delivery posted room msg eventId=${trigger.eventId} room=${roomId} chunks=${msgChunks.length} files=${uploadedIds.length}`);
     }
 
     // 3. Publish KYLON_HTML inline previews and native interactive KYLON_CARD right below in the same Thread!

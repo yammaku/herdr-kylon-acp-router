@@ -39,6 +39,16 @@ function log(msg) {
 }
 
 const PLAIN_NOTIFY_CHUNK_CHARS = 3400;
+const MAX_PLAIN_CHUNKS_PER_TICK = 3;
+const MAX_CONSECUTIVE_DELIVERY_ERRORS = 5;
+
+function parseRetryAfterMs(errMessage, fallbackMs = 15000) {
+  const raw = String(errMessage || '');
+  const m = raw.match(/"retryAfterMs"\s*:\s*(\d+)/i);
+  if (m) return Math.min(Math.max(Number(m[1]) + 2000, 5000), 5 * 60 * 1000);
+  if (/\b429\b|rate limit/i.test(raw)) return 65000;
+  return fallbackMs;
+}
 
 /**
  * Split long async replies cleanly at paragraph / line boundaries so no characters
@@ -186,9 +196,17 @@ async function deliverUpdate({
   urgent = false,
   notifyRunner,
   richDeliverer,
+  startChunkIndex = 0,
+  nowMs = Date.now(),
   logger = log,
 }) {
-  if (formatted.hasRichPayload && typeof richDeliverer === 'function') {
+  // Route rich payloads AND long (>1 chunk) messages through `richUrl` first so even a 20k-char
+  // reply uses ONE single webhook POST instead of bursting past Kylon's 5/min webhook rate limit.
+  if (
+    startChunkIndex === 0 &&
+    (formatted.hasRichPayload || formatted.text.length > PLAIN_NOTIFY_CHUNK_CHARS) &&
+    typeof richDeliverer === 'function'
+  ) {
     const richRes = await richDeliverer({
       target,
       roomId,
@@ -203,19 +221,53 @@ async function deliverUpdate({
       logger,
     });
     if (richRes?.delivered) {
-      return { mode: 'rich', eventId: richRes.eventId };
+      return { mode: 'rich', eventId: richRes.eventId, partial: false };
     }
   }
 
   const chunks = splitNotifyChunks(formatted.text, PLAIN_NOTIFY_CHUNK_CHARS);
-  for (let i = 0; i < chunks.length; i++) {
+  if (chunks.length === 0) {
+    return { mode: 'plain', chunks: 0, sentCount: 0, totalChunks: 0, partial: false };
+  }
+
+  let sentCount = Math.min(Math.max(0, Number(startChunkIndex) || 0), chunks.length);
+  const batchEnd = Math.min(chunks.length, sentCount + MAX_PLAIN_CHUNKS_PER_TICK);
+
+  for (let i = sentCount; i < batchEnd; i++) {
     const chunkTitle = chunks.length > 1 ? `${title}（${i + 1}/${chunks.length}）` : title;
     const args = [target, chunks[i], '--title', chunkTitle, '--internal-watchd'];
     if (urgent && i === 0) args.push('--urgent');
     if (threadRootId) args.push('--thread', threadRootId);
-    await notifyRunner(args);
+    try {
+      await notifyRunner(args);
+      sentCount = i + 1;
+    } catch (err) {
+      const retryMs = parseRetryAfterMs(err.message);
+      return {
+        mode: 'plain',
+        chunks: chunks.length,
+        sentCount,
+        totalChunks: chunks.length,
+        partial: true,
+        error: err.message,
+        nextAttemptAfterMs: nowMs + retryMs,
+      };
+    }
   }
-  return { mode: 'plain', chunks: chunks.length };
+
+  if (sentCount < chunks.length) {
+    // Pause 65s before sending the next plain-webhook batch so we stay cleanly under 5 req/min
+    return {
+      mode: 'plain',
+      chunks: chunks.length,
+      sentCount,
+      totalChunks: chunks.length,
+      partial: true,
+      nextAttemptAfterMs: nowMs + 65000,
+    };
+  }
+
+  return { mode: 'plain', chunks: chunks.length, sentCount, totalChunks: chunks.length, partial: false };
 }
 
 /**
@@ -235,6 +287,10 @@ export async function processWatchTicket(
   }
 ) {
   if (!ticket?.target) return { action: 'skip' };
+
+  if (Number(ticket.nextAttemptAfterMs) > nowMs) {
+    return { action: 'backoff', retryAtMs: Number(ticket.nextAttemptAfterMs) };
+  }
 
   const createdMs = ticket.createdAt ? Date.parse(ticket.createdAt) : nowMs;
   if (Number.isFinite(createdMs) && nowMs - createdMs > MAX_TICKET_AGE_MS) {
@@ -333,6 +389,9 @@ export async function processWatchTicket(
     if (delta || !ticket.lastDeliveredText) {
       const formatted = formatNotifyBody(delta, { target: ticket.target, turn: info.turn, isFinal: true });
       if (formatted.text || formatted.hasRichPayload) {
+        const bodyHash = hashText(formatted.text || formatted.coreText);
+        const startChunkIndex =
+          fresh.pendingChunkDelivery?.hash === bodyHash ? Number(fresh.pendingChunkDelivery.sentCount) || 0 : 0;
         const delivery = await deliverUpdate({
           formatted,
           target: ticket.target,
@@ -342,8 +401,39 @@ export async function processWatchTicket(
           urgent: true,
           notifyRunner,
           richDeliverer,
+          startChunkIndex,
+          nowMs,
           logger,
         });
+        if (delivery.partial) {
+          const nextErrors = delivery.error ? (Number(fresh.consecutiveErrors) || 0) + 1 : 0;
+          if (nextErrors >= MAX_CONSECUTIVE_DELIVERY_ERRORS) {
+            logger(
+              `circuit-breaker cleared watch ticket target=${ticket.target} after ${nextErrors} errors (sent ${delivery.sentCount}/${delivery.totalChunks}): ${delivery.error}`
+            );
+            await watchStore.clear(ticket.target);
+            return { action: 'circuit_broken', sentCount: delivery.sentCount, totalChunks: delivery.totalChunks };
+          }
+          await watchStore.write(ticket.target, {
+            ...fresh,
+            pendingChunkDelivery: {
+              hash: bodyHash,
+              sentCount: delivery.sentCount,
+              totalChunks: delivery.totalChunks,
+            },
+            nextAttemptAfterMs: delivery.nextAttemptAfterMs || nowMs + 65000,
+            consecutiveErrors: nextErrors,
+          });
+          logger(
+            `partial final delivery target=${ticket.target} sent=${delivery.sentCount}/${delivery.totalChunks} nextRetryInMs=${(delivery.nextAttemptAfterMs || nowMs + 65000) - nowMs}${delivery.error ? ` err=${delivery.error}` : ''}`
+          );
+          return {
+            action: 'partial_delivered',
+            sentCount: delivery.sentCount,
+            totalChunks: delivery.totalChunks,
+            nextAttemptAfterMs: delivery.nextAttemptAfterMs,
+          };
+        }
         logger(
           `delivered final background update target=${ticket.target} mode=${delivery.mode} thread=${ticket.threadRootId || 'inferred'} hasCard=${formatted.hasCard} attachments=${formatted.attachmentCount} chars=${formatted.coreText.length}`
         );

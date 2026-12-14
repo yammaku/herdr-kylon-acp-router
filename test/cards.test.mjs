@@ -833,3 +833,134 @@ test('herdr-watchd splits long async replies (>3400 chars) cleanly at paragraph 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('herdr-watchd routes long replies via single-POST richDeliverer first and checkpoints plain-webhook chunks without duplicating on 429', async () => {
+  const sections = [];
+  for (let i = 1; i <= 6; i++) {
+    sections.push(`段落 ${i}\n${'这是一段很长的背景调研和用例对比分析正文。'.repeat(160)}`);
+  }
+  const hugeReply = sections.join('\n\n');
+  const expectedChunks = splitNotifyChunks(hugeReply, 3400);
+  assert.ok(expectedChunks.length >= 5);
+
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watch-429-'));
+  const watchStore = createWatchStore(join(dir, 'watches'));
+  try {
+    // 1. With richDeliverer available, huge plain-text reply uses ONE single richDeliverer call (no webhook burst!)
+    const richCalls = [];
+    const ticketRich = await watchStore.write('chief-rich-long', {
+      target: 'chief-rich-long',
+      roomId: 'room_project',
+      threadRootId: 'thr_rich',
+      beforeText: '',
+      sentText: '出方案',
+      beforeStatusMsg: '',
+      lastDeliveredText: '',
+      createdAt: new Date().toISOString(),
+    });
+    const resRich = await processWatchTicket(ticketRich, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: () => ({
+        async get() { return { state: 'live', turn: 1, status: { state: 'done', msg: '' } }; },
+        async read() { return { text: `> 出方案\n${hugeReply}` }; },
+      }),
+      notifyRunner: async () => { throw new Error('should not hit plain webhook when richDeliverer succeeds'); },
+      richDeliverer: async (payload) => {
+        richCalls.push(payload);
+        return { delivered: true, eventId: 'evt_rich_long_1' };
+      },
+      logger: () => {},
+    });
+    assert.equal(resRich.action, 'final_delivered');
+    assert.equal(richCalls.length, 1);
+    assert.equal(richCalls[0].text, hugeReply);
+
+    // 2. Plain fallback (no richDeliverer): sends batch of 3 chunks, hits backoff, resumes at chunk 4,
+    //    and on HTTP 429 on chunk 5 checkpoints chunk 4 so chunks 1..4 are NEVER re-sent!
+    const ticketPlain = await watchStore.write('chief-plain-long', {
+      target: 'chief-plain-long',
+      roomId: 'room_project',
+      threadRootId: 'thr_plain',
+      beforeText: '',
+      sentText: '出方案',
+      beforeStatusMsg: '',
+      lastDeliveredText: '',
+      createdAt: new Date().toISOString(),
+    });
+    const plainSent = [];
+    let failOnceAtIdx = 4; // 5th chunk (0-based 4) throws 429 once
+    const fakeHc = () => ({
+      async get() { return { state: 'live', turn: 1, status: { state: 'done', msg: '' } }; },
+      async read() { return { text: `> 出方案\n${hugeReply}` }; },
+    });
+    const fakeNotify = async (args) => {
+      const idx = plainSent.length;
+      if (idx === failOnceAtIdx) {
+        failOnceAtIdx = -1;
+        throw new Error('Webhook POST failed (429): {"error":"Webhook endpoint rate limit exceeded","retryAfterMs":30000}');
+      }
+      plainSent.push(args);
+    };
+
+    const t0 = 1_700_000_000_000;
+    const r1 = await processWatchTicket(ticketPlain, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: fakeHc,
+      notifyRunner: fakeNotify,
+      richDeliverer: null,
+      logger: () => {},
+      nowMs: t0,
+    });
+    assert.equal(r1.action, 'partial_delivered');
+    assert.equal(r1.sentCount, 3);
+    assert.equal(plainSent.length, 3);
+
+    // During backoff window, ticket sleeps and sends nothing
+    const saved1 = await watchStore.read('chief-plain-long');
+    const rBackoff = await processWatchTicket(saved1, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: fakeHc,
+      notifyRunner: fakeNotify,
+      richDeliverer: null,
+      logger: () => {},
+      nowMs: t0 + 10000,
+    });
+    assert.equal(rBackoff.action, 'backoff');
+    assert.equal(plainSent.length, 3);
+
+    // After backoff: sends chunk 4, hits 429 on chunk 5 -> checkpoints sentCount=4 (never re-sends 1..4!)
+    const r2 = await processWatchTicket(saved1, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: fakeHc,
+      notifyRunner: fakeNotify,
+      richDeliverer: null,
+      logger: () => {},
+      nowMs: saved1.nextAttemptAfterMs + 100,
+    });
+    assert.equal(r2.action, 'partial_delivered');
+    assert.equal(r2.sentCount, 4);
+    assert.equal(plainSent.length, 4);
+
+    // After 429 retryAfterMs cooldown: finishes remaining chunks cleanly and clears ticket!
+    const saved2 = await watchStore.read('chief-plain-long');
+    const r3 = await processWatchTicket(saved2, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: fakeHc,
+      notifyRunner: fakeNotify,
+      richDeliverer: null,
+      logger: () => {},
+      nowMs: saved2.nextAttemptAfterMs + 100,
+    });
+    assert.equal(r3.action, 'final_delivered');
+    assert.equal(plainSent.length, expectedChunks.length);
+    assert.equal(plainSent.map((a) => a[1]).join('\n\n'), hugeReply);
+    assert.equal(await watchStore.read('chief-plain-long'), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
