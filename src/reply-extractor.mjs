@@ -8,9 +8,11 @@ const CHROME_LINE_PATTERNS = [
   /^esc to cancel\b/i,
   /^⏵⏵\s+bypass permissions/i,
   /^Auto mode:.*shift\+tab to cycle/i,
+  /^Press up to edit queued messages\b/i,
   /^✔\s+Update installed\b/i,
   /^✻\s+\w+\s+for\s+/i,
   /^●\s*\[\d{2}:\d{2}:\d{2}\].*\brunning\s*$/i,
+  /^●\s+Agent\([^)]+\)\s+·\s+.*(?:\d+[smh]|running|waiting|idle)\s*$/i,
   /^[>❯›]\s*$/,
 ];
 
@@ -30,16 +32,56 @@ function isChromeLine(line) {
 export function stripTrailingChrome(text) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   let poppedBottomDivider = false;
+  let sawQueuedFooter = false;
 
   while (lines.length > 0) {
     const last = lines[lines.length - 1];
     const trimmed = last.trim();
+
+    // Handle narrow-width wrapped status footer: `auto · Gemini 4 Neon · xhigh · 3 task(s) · /\ntasks`
+    if (
+      (trimmed === 'tasks' || trimmed === '/tasks') &&
+      lines.length >= 2 &&
+      /^(?:auto|plan|accept-edits)\s+·\s+.*\btask\(s\)/i.test(lines[lines.length - 2].trim())
+    ) {
+      lines.pop();
+      lines.pop();
+      continue;
+    }
+
     if (trimmed === '' || isChromeLine(last)) {
       if (DIVIDER_LINE_RE.test(trimmed)) {
         poppedBottomDivider = true;
       }
+      if (/^Press up to edit queued messages\b/i.test(trimmed)) {
+        sawQueuedFooter = true;
+      }
       lines.pop();
       continue;
+    }
+
+    // Strip trailing queued incoming message block (e.g. `▸ <hc from="...">... (alt+m to send immediately)`)
+    // rendered above `Press up to edit queued messages` at the bottom of the terminal UI.
+    if (sawQueuedFooter || /\(alt\+m to send immediately\)\s*$/i.test(trimmed)) {
+      let topQueuedIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const t = lines[i].trim();
+        if (t === '' || DIVIDER_LINE_RE.test(t) || isChromeLine(lines[i])) {
+          break;
+        }
+        if (/^[>❯›]\s+/.test(t) || /^[●○⏺✻]\s+/.test(t)) {
+          break;
+        }
+        if (/^▸\s+/.test(t)) {
+          topQueuedIdx = i;
+        }
+      }
+      if (topQueuedIdx !== -1) {
+        lines.length = topQueuedIdx;
+        sawQueuedFooter = false;
+        continue;
+      }
+      sawQueuedFooter = false;
     }
 
     // Claude Code renders a ghost autocomplete prompt suggestion right inside the bottom

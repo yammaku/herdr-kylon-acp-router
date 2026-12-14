@@ -21,6 +21,7 @@ import { createAcpServer } from '../src/acp-server.mjs';
 import { loadConfig, resolveRoute } from '../src/config.mjs';
 import { createWatchStore } from '../src/watch-store.mjs';
 import { processWatchTicket, splitNotifyChunks } from '../bin/herdr-watchd.mjs';
+import { stripTrailingChrome, extractNewReply } from '../src/reply-extractor.mjs';
 
 function collectAllFieldIds(compiled) {
   const ids = [];
@@ -963,4 +964,37 @@ test('herdr-watchd routes long replies via single-POST richDeliverer first and c
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('stripTrailingChrome removes queued incoming <hc> messages bar, wrapped task footer, and live subagent bar without touching real prose', () => {
+  const screen = [
+    '> 汇总当前进展',
+    '  当前主线进度正常，所有检查已通过。',
+    '  ▸ 这一行是正文里的正常箭头列表，必须保留。',
+    '────────────────────────────────────────────────────',
+    '  ▸ <hc from="t9q chief2">【chief2 回 t100】收到，你好。这边正在跑一条测试线...',
+    '    第二行折行内容...',
+    '  ▸ <hc from="t9q chief2">【chief2】现在开始落车，约 1 小时内门被我占着。 </hc>',
+    '  ▸ <hc from="t9q chief2">【chief2】给你一个工具层修正... (alt+m to send immediately)',
+    '  Press up to edit queued messages',
+    '  ● Agent(research: Docs Auditor) · Gemini 4 Neon  Reading file · 3m17s',
+    '────────────────────────────────────────────────────',
+    '  auto · Gemini 4 Neon · xhigh · 3 task(s) · /',
+    '  tasks',
+  ].join('\n');
+
+  const stripped = stripTrailingChrome(screen).join('\n');
+  assert.doesNotMatch(stripped, /<hc from=/);
+  assert.doesNotMatch(stripped, /Press up to edit queued messages/);
+  assert.doesNotMatch(stripped, /alt\+m to send immediately/);
+  assert.doesNotMatch(stripped, /3 task\(s\)/);
+  assert.doesNotMatch(stripped, /Agent\(research:/);
+  assert.match(stripped, /当前主线进度正常，所有检查已通过。/);
+  assert.match(stripped, /这一行是正文里的正常箭头列表，必须保留。/);
+
+  const extracted = extractNewReply({ beforeText: '', afterText: screen, sentText: '汇总当前进展' });
+  assert.equal(
+    extracted,
+    '当前主线进度正常，所有检查已通过。\n▸ 这一行是正文里的正常箭头列表，必须保留。'
+  );
 });
