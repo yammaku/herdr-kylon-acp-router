@@ -27,6 +27,18 @@ export function isProcessAlive(pid) {
   }
 }
 
+export function getKnownTranscriptPath(wm, info) {
+  if (!wm?.transcriptPath) return '';
+  if (
+    typeof info?.created_ms === 'number' &&
+    typeof wm.transcriptCreatedMs === 'number' &&
+    wm.transcriptCreatedMs !== info.created_ms
+  ) {
+    return '';
+  }
+  return String(wm.transcriptPath);
+}
+
 export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
   function filePath(target) {
     return join(baseDir, `${safeKey(target)}.json`);
@@ -71,13 +83,29 @@ export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
       });
     },
 
-    async markDelivered(target, { turn = null, statusMs = null, screenText = '', deliveredReply = '' } = {}) {
+    async markDelivered(
+      target,
+      {
+        turn = null,
+        statusMs = null,
+        screenText = '',
+        deliveredReply = '',
+        transcriptPath = '',
+        transcriptCreatedMs = null,
+      } = {}
+    ) {
       return this.write(target, {
         inLiveAcpTurn: false,
         acpPid: null,
         liveStartedAtMs: null,
         ...(typeof turn === 'number' ? { lastDeliveredTurn: turn } : {}),
         ...(typeof statusMs === 'number' ? { lastDeliveredStatusMs: statusMs } : {}),
+        ...(transcriptPath
+          ? {
+              transcriptPath: String(transcriptPath),
+              ...(typeof transcriptCreatedMs === 'number' ? { transcriptCreatedMs } : {}),
+            }
+          : {}),
         lastDeliveredReply: String(deliveredReply || '').slice(-4000),
         lastDeliveredReplyHash: hashText(deliveredReply),
         lastDeliveredScreenTail: String(screenText || '').slice(-2000),

@@ -6,10 +6,10 @@ import {
   hasActiveForegroundSpinner,
   isForegroundPromptIdle,
 } from './reply-extractor.mjs';
-import { readClaudeTurnReply } from './claude-transcript.mjs';
+import { readNativeTurnReplyWithMeta } from './native-transcript.mjs';
 import { createTurnStateStore } from './turn-state.mjs';
 import { createWatchStore } from './watch-store.mjs';
-import { createWatermarkStore } from './watermark-store.mjs';
+import { createWatermarkStore, getKnownTranscriptPath } from './watermark-store.mjs';
 import { extractRichUiDirectives } from './ui-cards.mjs';
 import {
   upsertRoute,
@@ -1090,8 +1090,11 @@ export async function handleShortcut(
     }
     const snap = await hc.read(route.target, Math.max(config.readHistoryLines || 200, 220));
     const screenText = snap.text || '';
-    const claudeReply = await readClaudeTurnReply(info).catch(() => '');
-    const reply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+    const cachedWm = await watermarkStore?.read(route.target).catch(() => null);
+    const nativeRes = await readNativeTurnReplyWithMeta(info, {
+      knownTranscriptPath: getKnownTranscriptPath(cachedWm, info),
+    }).catch(() => ({ reply: '', transcriptPath: null }));
+    const reply = nativeRes.reply || extractLatestTurnReply(screenText, info.status?.msg || '');
     if (info.status?.state === 'working' && hasActiveForegroundSpinner(screenText) && !reply) {
       return `\`${route.target}\` 目前正在前台运行中（turn ${info.turn ?? '?'}），尚未输出回复。发 \`!screen\` 可查看实时画面，或发 \`!stop\` 中断。`;
     }
@@ -1104,6 +1107,8 @@ export async function handleShortcut(
         statusMs: info.status_ms,
         screenText,
         deliveredReply: reply,
+        transcriptPath: nativeRes.transcriptPath || '',
+        transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
       })
       .catch(() => {});
     return { text: reply, richPostProcess: true };
@@ -2812,6 +2817,7 @@ async function waitUntilIdleOrBlocked({
   deadlineMs = null,
   turnStartedMs = 0,
   stopWhenPromptIdle = false,
+  knownTranscriptPath = '',
 }) {
   const totalBudgetSeconds = (config.waitChunkSeconds || 90) * (config.maxWaitRounds || 6);
   const checkStepSeconds =
@@ -2824,6 +2830,7 @@ async function waitUntilIdleOrBlocked({
   let latestInfo = null;
   let waitedChecks = 0;
   let lastCandidateReply = '';
+  let lastCandidateTranscriptPath = '';
   let stableTicks = 0;
 
   while (waitedChecks < maxChecks) {
@@ -2915,17 +2922,21 @@ async function waitUntilIdleOrBlocked({
         const spinnerActive = hasActiveForegroundSpinner(screenText);
         const isClaude = latestInfo?.status?.app === 'claude-code';
         const promptIdle = isForegroundPromptIdle(screenText);
-        // For Claude Code, only consider early-settled once its foreground prompt is genuinely idle,
-        // and prefer the full JSONL transcript so 48-row alternate-screen replies aren't truncated.
+        // Prefer the native CLI JSONL transcript (Claude Code / Antigravity / Codex) so replies
+        // are clean, untruncated Markdown without terminal chrome; fall back to `hc read` when
+        // no native transcript is available.
         let candidate = '';
+        let candidateTranscriptPath = '';
         if (!spinnerActive && (!isClaude || promptIdle)) {
-          if (isClaude) {
-            candidate = await readClaudeTurnReply(latestInfo, {
-              sentText: firstSendText,
-              minTimestampMs: turnStartedMs ? turnStartedMs - 5000 : 0,
-            }).catch(() => '');
-          }
-          if (!candidate) {
+          const nativeRes = await readNativeTurnReplyWithMeta(latestInfo, {
+            sentText: firstSendText,
+            minTimestampMs: turnStartedMs ? turnStartedMs - 5000 : 0,
+            requireSettled: !isClaude,
+            knownTranscriptPath,
+          }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
+          candidate = nativeRes.reply || '';
+          candidateTranscriptPath = nativeRes.transcriptPath || '';
+          if (!candidate && !(nativeRes.transcriptPath && !nativeRes.settled)) {
             candidate = extractNewReply({
               beforeText,
               afterText: screenText,
@@ -2941,6 +2952,7 @@ async function waitUntilIdleOrBlocked({
             stableTicks++;
           } else {
             lastCandidateReply = candidate;
+            lastCandidateTranscriptPath = candidateTranscriptPath;
             stableTicks = 1;
           }
           const hasCard = extractRichUiDirectives(candidate).cardSpecs.length > 0;
@@ -2950,6 +2962,7 @@ async function waitUntilIdleOrBlocked({
               cancelled: false,
               earlySettled: true,
               settledReply: candidate,
+              transcriptPath: lastCandidateTranscriptPath,
               latestInfo,
               statusState: 'working',
               waitedSeconds: waitedChecks * checkStepSeconds,
@@ -2957,6 +2970,7 @@ async function waitUntilIdleOrBlocked({
           }
         } else {
           lastCandidateReply = '';
+          lastCandidateTranscriptPath = '';
           stableTicks = 0;
         }
       } catch {
@@ -3148,12 +3162,15 @@ export async function forwardToChief({
     const latestState = await stateStore.read(route.target);
     if (latestState.inFlight && waitInFlight.statusState !== 'working') {
       const doneSnap = await hc.read(route.target, config.readHistoryLines);
-      const claudePrev = await readClaudeTurnReply(waitInFlight.latestInfo || info, {
+      const prevInfo = waitInFlight.latestInfo || info;
+      const prevWm = await watermarkStore?.read(route.target).catch(() => null);
+      const nativePrev = await readNativeTurnReplyWithMeta(prevInfo, {
         sentText: latestState.inFlight.sentText || '',
         minTimestampMs: (latestState.inFlight.startedAt || 0) - 5000,
-      }).catch(() => '');
+        knownTranscriptPath: getKnownTranscriptPath(prevWm, prevInfo),
+      }).catch(() => ({ reply: '', transcriptPath: null }));
       const prevReply =
-        claudePrev ||
+        nativePrev.reply ||
         extractNewReply({
           beforeText: latestState.inFlight.beforeText || '',
           afterText: doneSnap.text || '',
@@ -3235,12 +3252,14 @@ export async function forwardToChief({
   } else if (saved.inFlight) {
     // Edge case: Chief finished Msg 1 right between Turn 1 cancel and Turn 2 start!
     const doneSnap = await hc.read(route.target, config.readHistoryLines);
-    const claudePrev = await readClaudeTurnReply(info, {
+    const prevWm = await watermarkStore?.read(route.target).catch(() => null);
+    const nativePrev = await readNativeTurnReplyWithMeta(info, {
       sentText: saved.inFlight.sentText || '',
       minTimestampMs: (saved.inFlight.startedAt || 0) - 5000,
-    }).catch(() => '');
+      knownTranscriptPath: getKnownTranscriptPath(prevWm, info),
+    }).catch(() => ({ reply: '', transcriptPath: null }));
     const prevReply =
-      claudePrev ||
+      nativePrev.reply ||
       extractNewReply({
         beforeText: saved.inFlight.beforeText || '',
         afterText: doneSnap.text || '',
@@ -3371,6 +3390,9 @@ async function executeSingleTurn({
     },
   });
 
+  const cachedWm = await watermarkStore?.read(route.target).catch(() => null);
+  const knownTranscriptPath = getKnownTranscriptPath(cachedWm, beforeInfo);
+
   let outcome;
   try {
     outcome = await waitUntilIdleOrBlocked({
@@ -3383,6 +3405,7 @@ async function executeSingleTurn({
       beforeStatusMsg,
       deadlineMs,
       turnStartedMs,
+      knownTranscriptPath,
     });
   } finally {
     watcher?.stop();
@@ -3444,6 +3467,11 @@ async function executeSingleTurn({
         turn: outcome.latestInfo?.turn,
         statusMs: outcome.latestInfo?.status_ms,
         deliveredReply: outcome.settledReply,
+        transcriptPath: outcome.transcriptPath || knownTranscriptPath,
+        transcriptCreatedMs:
+          typeof (outcome.latestInfo?.created_ms ?? beforeInfo?.created_ms) === 'number'
+            ? (outcome.latestInfo?.created_ms ?? beforeInfo?.created_ms)
+            : null,
       })
       .catch(() => {});
     if (typeof spawnWatcher === 'function') {
@@ -3489,12 +3517,14 @@ async function executeSingleTurn({
   await consumePendingHandoff();
 
   const afterSnap = await hc.read(route.target, config.readHistoryLines);
-  const claudeReply = await readClaudeTurnReply(outcome.latestInfo || beforeInfo, {
+  const finalInfo = outcome.latestInfo || beforeInfo;
+  const nativeRes = await readNativeTurnReplyWithMeta(finalInfo, {
     sentText: effectivePrompt,
     minTimestampMs: turnStartedMs - 5000,
-  }).catch(() => '');
+    knownTranscriptPath,
+  }).catch(() => ({ reply: '', transcriptPath: null }));
   const reply =
-    claudeReply ||
+    nativeRes.reply ||
     extractNewReply({
       beforeText,
       afterText: afterSnap.text || '',
@@ -3509,6 +3539,8 @@ async function executeSingleTurn({
       statusMs: outcome.latestInfo?.status_ms,
       screenText: afterSnap.text || '',
       deliveredReply: reply,
+      transcriptPath: nativeRes.transcriptPath || knownTranscriptPath,
+      transcriptCreatedMs: typeof finalInfo?.created_ms === 'number' ? finalInfo.created_ms : null,
     })
     .catch(() => {});
 

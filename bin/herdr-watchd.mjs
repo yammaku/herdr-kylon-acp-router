@@ -4,7 +4,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHcClient } from '../src/hc-client.mjs';
 import { createWatchStore } from '../src/watch-store.mjs';
-import { createWatermarkStore, hashText, isProcessAlive } from '../src/watermark-store.mjs';
+import {
+  createWatermarkStore,
+  getKnownTranscriptPath,
+  hashText,
+  isProcessAlive,
+} from '../src/watermark-store.mjs';
 import { loadConfig, resolveProjectByCwd, findRouteForTarget } from '../src/config.mjs';
 import {
   extractNewReply,
@@ -13,7 +18,7 @@ import {
   hasActiveForegroundSpinner,
   isForegroundPromptIdle,
 } from '../src/reply-extractor.mjs';
-import { readClaudeTurnReply } from '../src/claude-transcript.mjs';
+import { readNativeTurnReplyWithMeta } from '../src/native-transcript.mjs';
 import { extractRichUiDirectives } from '../src/ui-cards.mjs';
 import { extractAttachmentDirectives } from '../src/attachments.mjs';
 import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
@@ -358,20 +363,33 @@ export async function processWatchTicket(
     }
     return { action: 'waiting_blocked' };
   }
-  let claudeReply = await readClaudeTurnReply(info, { sentText: ticket.sentText || '' }).catch(() => '');
-  if (!claudeReply && statusState !== 'working') {
-    // Fallback on finished Claude Code turns if prompt was wrapped/normalized differently
-    claudeReply = await readClaudeTurnReply(info).catch(() => '');
+  const ticketWm = await watermarkStore?.read(ticket.target).catch(() => null);
+  const knownTranscriptPath = getKnownTranscriptPath(ticketWm, info);
+  let nativeRes = await readNativeTurnReplyWithMeta(info, {
+    sentText: ticket.sentText || '',
+    requireSettled: statusState === 'working',
+    knownTranscriptPath,
+  }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
+  if (!nativeRes.reply && statusState !== 'working') {
+    // Fallback on finished turns if prompt was wrapped/normalized differently or woken by a system message
+    nativeRes = await readNativeTurnReplyWithMeta(info, {
+      knownTranscriptPath: nativeRes.transcriptPath || knownTranscriptPath,
+    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false }));
   }
+  const nativeUnsettledWorking =
+    statusState === 'working' && Boolean(nativeRes.transcriptPath) && !nativeRes.settled;
   const fullReply =
-    claudeReply ||
-    extractNewReply({
-      beforeText: ticket.beforeText || '',
-      afterText: screenText,
-      sentText: ticket.sentText || '',
-      beforeStatusMsg: statusState === 'working' ? '' : (ticket.beforeStatusMsg || ''),
-      afterStatusMsg: statusState === 'working' ? '' : (info.status?.msg || ''),
-    });
+    nativeRes.reply ||
+    (nativeUnsettledWorking
+      ? ''
+      : extractNewReply({
+          beforeText: ticket.beforeText || '',
+          afterText: screenText,
+          sentText: ticket.sentText || '',
+          beforeStatusMsg: statusState === 'working' ? '' : (ticket.beforeStatusMsg || ''),
+          afterStatusMsg: statusState === 'working' ? '' : (info.status?.msg || ''),
+        }));
+  const resolvedTranscriptPath = nativeRes.transcriptPath || knownTranscriptPath;
   const delta = extractDeltaAfterDelivered(fullReply, ticket.lastDeliveredText || '');
 
   // Final completion: status is no longer working
@@ -445,6 +463,8 @@ export async function processWatchTicket(
         statusMs: info.status_ms,
         screenText,
         deliveredReply: fullReply || extractLatestTurnReply(screenText, info.status?.msg || ''),
+        transcriptPath: resolvedTranscriptPath,
+        transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
       })
       .catch(() => {});
     await watchStore.clear(ticket.target);
@@ -488,6 +508,8 @@ export async function processWatchTicket(
           statusMs: info.status_ms,
           screenText,
           deliveredReply: fullReply,
+          transcriptPath: resolvedTranscriptPath,
+          transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
         })
         .catch(() => {});
       stabilityMap.delete(ticket.target);
@@ -557,13 +579,18 @@ export async function scanBoundSessionsForAsyncWakeups({
       } catch {
         screenText = '';
       }
-      const claudeReply = await readClaudeTurnReply(info).catch(() => '');
-      const latestReply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+      const nativeSeed = await readNativeTurnReplyWithMeta(info).catch(() => ({
+        reply: '',
+        transcriptPath: null,
+      }));
+      const latestReply = nativeSeed.reply || extractLatestTurnReply(screenText, info.status?.msg || '');
       await watermarkStore.markDelivered(target, {
         turn: info.turn,
         statusMs: info.status_ms,
         screenText,
         deliveredReply: latestReply,
+        transcriptPath: nativeSeed.transcriptPath || '',
+        transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
       });
       logger(`seeded async watermark target=${target} turn=${info.turn ?? '?'}`);
       results.push({ target, action: 'seeded' });
@@ -652,8 +679,17 @@ export async function scanBoundSessionsForAsyncWakeups({
       continue;
     }
 
-    const claudeReply = await readClaudeTurnReply(info).catch(() => '');
-    const latestReply = claudeReply || extractLatestTurnReply(screenText, info.status?.msg || '');
+    const asyncKnownPath = getKnownTranscriptPath(wm, info);
+    const nativeAsync = await readNativeTurnReplyWithMeta(info, {
+      requireSettled: statusState === 'working',
+      knownTranscriptPath: asyncKnownPath,
+    }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
+    const asyncUnsettledWorking =
+      statusState === 'working' && Boolean(nativeAsync.transcriptPath) && !nativeAsync.settled;
+    const latestReply =
+      nativeAsync.reply ||
+      (asyncUnsettledWorking ? '' : extractLatestTurnReply(screenText, info.status?.msg || ''));
+    const asyncTranscriptPath = nativeAsync.transcriptPath || asyncKnownPath;
     const latestHash = hashText(latestReply);
     if (!latestReply || latestHash === wm.lastDeliveredReplyHash) {
       // No new prose yet (e.g. silent status update): advance watermark if idle so we don't re-read endlessly
@@ -754,6 +790,8 @@ export async function scanBoundSessionsForAsyncWakeups({
       statusMs: info.status_ms,
       screenText,
       deliveredReply: latestReply,
+      transcriptPath: asyncTranscriptPath,
+      transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
     });
     asyncStabilityMap.delete(target);
   }

@@ -1,0 +1,370 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  parseAgyTranscriptTail,
+  parseCodexTranscriptTail,
+  readAgyTurnReplyWithMeta,
+  readCodexTurnReplyWithMeta,
+  readNativeTurnReplyWithMeta,
+} from '../src/native-transcript.mjs';
+import { createWatermarkStore, getKnownTranscriptPath } from '../src/watermark-store.mjs';
+
+test('parseAgyTranscriptTail handles sentText turns, tool narration filtering, peer USER_INPUT isolation, and SYSTEM_MESSAGE wakeups', () => {
+  const lines = [
+    JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: '2026-12-14T10:00:00Z',
+      content: '<USER_REQUEST>\nSummarize build status and table\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:00:02Z',
+      content: 'Checking build logs...',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:00:05Z',
+      content: 'huge raw command output',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:00:08Z',
+      content: '| Check | Result |\n| --- | --- |\n| Unit | Pass |',
+    }),
+    // Peer message arrives later without a reply yet
+    JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: '2026-12-14T10:01:00Z',
+      content: '<USER_REQUEST>\n<hc from="t2 peer">FYI sync finished</hc>\n</USER_REQUEST>',
+    }),
+  ].join('\n');
+
+  const withSent = parseAgyTranscriptTail(lines, {
+    sentText: 'Summarize build status and table',
+    requireSettled: true,
+  });
+  assert.equal(withSent.foundUserTurn, true);
+  assert.equal(withSent.settled, true);
+  assert.equal(withSent.reply, '| Check | Result |\n| --- | --- |\n| Unit | Pass |');
+  assert.ok(!withSent.reply.includes('Checking build logs'));
+
+  // Without sentText (`!last` / async wakeup): skips unanswered trailing USER_INPUT and returns latest completed reply
+  const latest = parseAgyTranscriptTail(lines);
+  assert.equal(latest.foundUserTurn, true);
+  assert.equal(latest.settled, true);
+  assert.equal(latest.reply, '| Check | Result |\n| --- | --- |\n| Unit | Pass |');
+
+  // Unsettled mid-tool turn must NOT satisfy requireSettled: true
+  const unsettledLines = [
+    JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: '2026-12-14T10:05:00Z',
+      content: '<USER_REQUEST>\nRun migration check\n</USER_REQUEST>',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:05:02Z',
+      content: 'Running check now...',
+      tool_calls: [{ name: 'run_command' }],
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:05:04Z',
+      content: 'stdout...',
+    }),
+  ].join('\n');
+  const midTool = parseAgyTranscriptTail(unsettledLines, {
+    sentText: 'Run migration check',
+    requireSettled: true,
+  });
+  assert.equal(midTool.settled, false);
+  assert.equal(midTool.reply, '');
+
+  // SYSTEM_MESSAGE subagent wakeup produces a clean reply with no sentText
+  const wakeupLines = [
+    ...lines.split('\n'),
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      created_at: '2026-12-14T10:02:00Z',
+      content: '<SYSTEM_MESSAGE>Background subagent completed</SYSTEM_MESSAGE>',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-14T10:02:05Z',
+      content: 'Subagent finished: all 4 benchmarks passed.',
+    }),
+  ].join('\n');
+  const wakeupRes = parseAgyTranscriptTail(wakeupLines);
+  assert.equal(wakeupRes.foundUserTurn, true);
+  assert.equal(wakeupRes.settled, true);
+  assert.equal(wakeupRes.reply, 'Subagent finished: all 4 benchmarks passed.');
+});
+
+test('readAgyTurnReplyWithMeta prefers transcript_full.jsonl, isolates concurrent sessions in same repo, and handles /clear cache refresh', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-native-agy-'));
+  try {
+    const brainRoot = join(dir, 'brain');
+    const wmStore = createWatermarkStore(join(dir, 'watermarks'));
+    const uuidA = '11111111-1111-4111-8111-111111111111';
+    const uuidB = '22222222-2222-4222-8222-222222222222';
+    const uuidB2 = '33333333-3333-4333-8333-333333333333';
+
+    const logsA = join(brainRoot, uuidA, '.system_generated', 'logs');
+    const logsB = join(brainRoot, uuidB, '.system_generated', 'logs');
+    const logsB2 = join(brainRoot, uuidB2, '.system_generated', 'logs');
+    await mkdir(logsA, { recursive: true });
+    await mkdir(logsB, { recursive: true });
+    await mkdir(logsB2, { recursive: true });
+
+    const longFullReplyA = 'ALPHA_FULL_MARKDOWN_REPORT ' + 'x'.repeat(2400) + ' END_ALPHA';
+    // Compact transcript is truncated; full transcript has complete content
+    await writeFile(
+      join(logsA, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-14T08:00:00Z',
+          content: '<USER_REQUEST>\nAudit alpha pipeline\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-14T08:00:05Z',
+          content: 'ALPHA_TRUNCATED...',
+          truncated_fields: ['content'],
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    await writeFile(
+      join(logsA, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-14T08:00:00Z',
+          content: '<USER_REQUEST>\nAudit alpha pipeline\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-14T08:00:05Z',
+          content: longFullReplyA,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Second concurrent agy session in the EXACT SAME cwd started later without `--resume`
+    const betaCreatedMs = Date.parse('2026-12-14T09:00:00Z');
+    await writeFile(
+      join(logsB, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-14T09:00:02Z',
+          content: '<USER_REQUEST>\nDraft beta launch checklist for /tmp/demo-repo\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-14T09:00:10Z',
+          content: 'BETA_CLEAN_MARKDOWN_REPLY: 1. Build 2. Verify',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const infoA = {
+      name: 'alpha-chief',
+      cwd: '/tmp/demo-repo',
+      created_ms: Date.parse('2026-12-14T07:59:50Z'),
+      argv: ['agy', '--model', 'gemini-4-neon-xhigh', '--resume', uuidA],
+      status: { app: 'antigravity', state: 'done', msg: 'done' },
+      status_ms: Date.parse('2026-12-14T08:00:06Z'),
+    };
+    const infoB = {
+      name: 'beta-chief',
+      cwd: '/tmp/demo-repo',
+      created_ms: betaCreatedMs,
+      argv: ['agy', '--model', 'gemini-4-neon-xhigh'],
+      status: { app: 'antigravity', state: 'done', msg: 'ready' },
+      status_ms: Date.parse('2026-12-14T09:00:11Z'),
+    };
+
+    const resA = await readAgyTurnReplyWithMeta(infoA, { brainRoot, flushRetryMs: 0 });
+    assert.equal(resA.reply, longFullReplyA);
+    assert.ok(resA.transcriptPath.endsWith('transcript_full.jsonl'));
+
+    const resB = await readAgyTurnReplyWithMeta(infoB, {
+      sentText: 'Draft beta launch checklist for /tmp/demo-repo',
+      brainRoot,
+      flushRetryMs: 0,
+    });
+    assert.equal(resB.reply, 'BETA_CLEAN_MARKDOWN_REPLY: 1. Build 2. Verify');
+    assert.ok(resB.transcriptPath.includes(uuidB));
+
+    // Cache beta's transcript path in watermarkStore -> subsequent no-sentText `!last` uses cached path cleanly
+    await wmStore.markDelivered('beta-chief', {
+      turn: 1,
+      statusMs: infoB.status_ms,
+      deliveredReply: resB.reply,
+      transcriptPath: resB.transcriptPath,
+      transcriptCreatedMs: infoB.created_ms,
+    });
+    const wmB = await wmStore.read('beta-chief');
+    const cachedPath = getKnownTranscriptPath(wmB, infoB);
+    assert.equal(cachedPath, resB.transcriptPath);
+
+    const resBCached = await readAgyTurnReplyWithMeta(infoB, {
+      brainRoot,
+      knownTranscriptPath: cachedPath,
+      flushRetryMs: 0,
+    });
+    assert.equal(resBCached.reply, 'BETA_CLEAN_MARKDOWN_REPLY: 1. Build 2. Verify');
+
+    // Simulate `/clear` inside beta-chief creating uuidB2: cached path does not contain new sentText,
+    // so resolver automatically refreshes to uuidB2!
+    await writeFile(
+      join(logsB2, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-12-14T09:10:00Z',
+          content: '<USER_REQUEST>\nFresh post-clear architecture review\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-14T09:10:06Z',
+          content: 'POST_CLEAR_REPLY_OK',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const resBRefreshed = await readAgyTurnReplyWithMeta(infoB, {
+      sentText: 'Fresh post-clear architecture review',
+      brainRoot,
+      knownTranscriptPath: cachedPath,
+      flushRetryMs: 0,
+    });
+    assert.equal(resBRefreshed.reply, 'POST_CLEAR_REPLY_OK');
+    assert.ok(resBRefreshed.transcriptPath.includes(uuidB2));
+
+    // Restarted session with different created_ms invalidates old watermark cache
+    assert.equal(getKnownTranscriptPath(wmB, { ...infoB, created_ms: betaCreatedMs + 99999 }), '');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTranscriptTail and readNativeTurnReplyWithMeta handle Codex final_answer, commentary filtering, and unknown fallback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-native-codex-'));
+  try {
+    const sessionsRoot = join(dir, 'codex-sessions', '2026', '12', '14');
+    await mkdir(sessionsRoot, { recursive: true });
+    const rolloutPath = join(sessionsRoot, 'rollout-2026-12-14T09-00-00-44444444-4444-4444-8444-444444444444.jsonl');
+
+    const lines = [
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:00Z',
+        type: 'session_meta',
+        payload: { id: '44444444-4444-4444-8444-444444444444', cwd: '/tmp/codex-repo', timestamp: '2026-12-14T09:00:00Z' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:01Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '<environment_context><cwd>/tmp/codex-repo</cwd></environment_context>' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:02Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Inspect API pagination edge cases' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:04Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'commentary',
+          content: [{ type: 'output_text', text: 'Reading route handlers...' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:08Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: 'Found 2 cursor boundary bugs and added regression tests.' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-14T09:00:08Z',
+        type: 'event_msg',
+        payload: {
+          type: 'task_complete',
+          last_agent_message: 'Found 2 cursor boundary bugs and added regression tests.',
+        },
+      }),
+    ].join('\n');
+
+    await writeFile(rolloutPath, lines + '\n', 'utf8');
+
+    const parsed = parseCodexTranscriptTail(lines, {
+      sentText: 'Inspect API pagination edge cases',
+      requireSettled: true,
+    });
+    assert.equal(parsed.foundUserTurn, true);
+    assert.equal(parsed.settled, true);
+    assert.equal(parsed.reply, 'Found 2 cursor boundary bugs and added regression tests.');
+
+    const codexInfo = {
+      name: 'codex-worker',
+      cwd: '/tmp/codex-repo',
+      created_ms: Date.parse('2026-12-14T08:59:55Z'),
+      argv: ['codex', '-m', 'gpt-6.3-astra'],
+      status: { app: 'codex', state: 'done', msg: 'done' },
+      status_ms: Date.parse('2026-12-14T09:00:09Z'),
+    };
+    const codexRes = await readNativeTurnReplyWithMeta(codexInfo, {
+      sentText: 'Inspect API pagination edge cases',
+      codexSessionsRoot: join(dir, 'codex-sessions'),
+      flushRetryMs: 0,
+    });
+    assert.equal(codexRes.provider, 'codex');
+    assert.equal(codexRes.reply, 'Found 2 cursor boundary bugs and added regression tests.');
+    assert.equal(codexRes.transcriptPath, rolloutPath);
+
+    // Unknown CLI cleanly returns empty string so callers fall back to screen extraction
+    const unknownRes = await readNativeTurnReplyWithMeta({
+      name: 'custom-agent',
+      argv: ['aider'],
+      status: { app: 'aider', state: 'done' },
+    });
+    assert.equal(unknownRes.provider, 'unknown');
+    assert.equal(unknownRes.reply, '');
+    assert.equal(unknownRes.transcriptPath, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
