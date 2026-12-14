@@ -279,7 +279,7 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     assert.equal(new Set(newIds).size, newIds.length);
     assert.deepEqual(
       compiledNew.actions[0].input.fields.map((f) => f.fieldId),
-      ['new_agy_model', 'new_agy_effort', 'new_agy_perm', 'new_agy_name', 'new_agy_task']
+      ['new_agy_model', 'new_agy_effort', 'new_agy_perm', 'new_agy_name']
     );
 
     // 2. Submitting Antigravity modal with uppercase `Performance-chief`, `xhigh`, `bypass`, and omitted model auto-normalizes name & picks `gemini-4-neon-xhigh`
@@ -402,6 +402,10 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
       'model_reasoning_effort="xhigh"',
     ]);
     assert.equal(createdThreads[1].title, '性能优化 (chief2) — project-coding');
+    // Standard modal without initial task posts a clean ready-to-chat prompt inside the new thread
+    assert.equal(postedThreadNotes.length, 2);
+    assert.equal(postedThreadNotes[1].threadRootId, 'thr_chief2');
+    assert.match(postedThreadNotes[1].text, /请直接在下方输入框发送你的第一个任务/);
 
     // 5. Lobby with 2 unbound sessions keeps open_session_target AND clicking "新建 Chief" opens the 3-provider picker card!
     liveTerminals.push(

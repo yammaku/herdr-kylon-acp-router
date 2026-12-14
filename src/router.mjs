@@ -417,15 +417,6 @@ function buildProviderNewModalFields({ prefix, providerKey, config = {} }) {
       label: '会话名称（可选，大小写/空格/中文自动整理，留空自动编号）',
       placeholder: '例如 Performance Chief 或 性能优化',
       maxLength: 64,
-    },
-    {
-      type: 'textarea',
-      fieldId: `${prefix}_task`,
-      label: '初始任务（可选，留空则启动后待命）',
-      placeholder: '想让新 Chief 启动后立刻做的第一件事',
-      maxLength: 4000,
-      minRows: 2,
-      maxRows: 6,
     }
   );
   return fields;
@@ -458,7 +449,7 @@ function buildProviderNewModalActions({ actionPrefix = 'new_provider', fieldPref
       input: {
         presentation: 'modal',
         title: `在 ${roomLabel} 新建 ${meta.label}`,
-        description: `按顺序选择模型（默认 ${defaultLabel}）、思考强度、权限、可选名称与初始任务；大小写与空格会自动整理。`,
+        description: `按顺序选择模型（默认 ${defaultLabel}）、思考强度、权限与可选名称；建好专属线程后直接进线程发第一个任务。`,
         submitLabel: '确认新建并启动',
         fields: buildProviderNewModalFields({ prefix: `${fieldPrefix}_${key}`, providerKey: key, config }),
       },
@@ -474,11 +465,11 @@ export function buildNewSessionCardSpec({ project = null, config = {} } = {}) {
     config,
     project,
   });
-  const lead = `在 ${roomLabel} 新建本机 Chief 会话：先选择模型平台，点开即按顺序选模型、思考强度、权限、名称与初始任务（随时可操作，未提交前不会改动任何本机会话）。`;
+  const lead = `在 ${roomLabel} 新建本机 Chief 会话：先选择模型平台，点开即按顺序选模型、思考强度、权限与可选名称，建好后直接进专属线程发第一个任务（随时可操作，未提交前不会改动任何本机会话）。`;
   const blocks = [{ type: 'markdown', content: lead }];
   const fallbackText =
     `在 ${roomLabel} 新建本机 Chief 会话：先选平台（${actions.map((a) => a.label).join(' / ')}），` +
-    '点开后按顺序选择该平台的专属模型、思考强度、权限模式、可选名称与初始任务。';
+    '点开后按顺序选择该平台的专属模型、思考强度、权限模式与可选名称，建好后进线程发首个任务。';
   return { blocks, actions, fallbackText };
 }
 
@@ -1596,7 +1587,7 @@ async function spawnNewSession({
     roomId: parsed.roomId,
     target: cleanName,
     title: displayTitle,
-    agentName: preset.label || resolvedKey,
+    agentName: presetDesc,
     cwd: project.repoPath,
     participants: parsed.authorId ? [parsed.authorId] : [],
   });
@@ -1653,6 +1644,15 @@ async function spawnNewSession({
         })
         .catch(() => {});
     }
+  } else if (typeof threadsClient.postThreadNote === 'function') {
+    await threadsClient
+      .postThreadNote({
+        workspaceId: parsed.workspaceId,
+        roomId: parsed.roomId,
+        threadRootId: created.threadRootId,
+        text: `\`${cleanName}\` 已就绪（${presetDesc}），请直接在下方输入框发送你的第一个任务（支持任意长文、代码、截图与附件；开始处理亮 👀，完成后亮 ✅）。`,
+      })
+      .catch(() => {});
   }
 
   const link = formatThreadLink({
@@ -1661,8 +1661,12 @@ async function spawnNewSession({
     threadRootId: created.threadRootId,
     label: created.title,
   });
-  const taskNote = trimmedTask ? '并已送入初始任务（后台执行中，完成后会自动发回该线程），' : '';
-  return `已在本机拉起新会话 \`${cleanName}\`（${presetDesc} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`;
+  const taskNote = trimmedTask
+    ? '并已送入初始任务（后台执行中，完成后会自动发回该线程），'
+    : '请点进专属线程直接发送你的第一个任务：';
+  return trimmedTask
+    ? `已在本机拉起新会话 \`${cleanName}\`（${presetDesc} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`
+    : `已在本机拉起新会话 \`${cleanName}\`（${presetDesc} · \`${project.repoPath}\`），${taskNote}${link}。`;
 }
 
 async function executeHandover({ fromTarget, toTarget, customTitle = '', config, project, hc, parsed, threadsClient }) {
@@ -2003,7 +2007,7 @@ export async function handleNewSessionCardInteraction(
   }
   if (sub.action === 'open_picker') {
     return {
-      text: '请先在下方卡片选择模型平台，点开即可按顺序配置模型、思考强度、权限、名称与初始任务。',
+      text: '请先在下方卡片选择模型平台，点开即可按顺序配置模型、思考强度、权限与可选名称，建好后进线程发第一个任务。',
       cardSpec: buildNewSessionCardSpec({ project, config }),
     };
   }

@@ -51,7 +51,7 @@ Zero-LLM ACP (Agent Client Protocol) router that connects Kylon rooms and thread
 
 Inside any linked room or session thread (card-first on mobile, CLI fallback always available):
 
-- `!new` — Open an interactive Kylon form card in a Project Room to name a session, choose platform (`agy` / `claude` / `codex`), reasoning effort, permission mode, optional exact model, and optional initial task (also reachable via the persistent **New Chief** button in the Project Lobby card).
+- `!new` — Open an interactive Kylon provider-picker card in a Project Room (`agy` / `claude` / `codex`); tapping a provider opens an instant modal to pick model, reasoning effort, permission mode, and optional name (auto-normalized), then opens a ready-to-chat dedicated thread for your first prompt (also reachable directly from the persistent Project Lobby card).
 - `!new <name> [agy|claude|codex] [--model <id>] [--effort <level>] [--perm <mode>] [task]` — Direct CLI form of `!new`.
 - `!menu` / `!panel` — Inside any bound session thread, open a 4-action quick control card (Switch Model, Interrupt & Send New Prompt, Fetch Latest Full Reply, Stop Current Turn with confirmation).
 - `!switch` — Open an interactive Kylon selection card to switch model (`agy` / `claude` / `codex`), reasoning effort, permission mode, or fresh vs returning-delta session in the same thread.
