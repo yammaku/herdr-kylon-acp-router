@@ -1500,6 +1500,7 @@ async function spawnNewSession({
   hc,
   parsed,
   threadsClient,
+  watchStore = defaultWatchStore,
   fromCard = false,
 }) {
   if (!parsed?.roomId) {
@@ -1618,13 +1619,49 @@ async function spawnNewSession({
       .catch(() => {});
   }
 
+  const trimmedTask = String(initialTask || '').trim();
+  if (trimmedTask) {
+    if (typeof threadsClient.postThreadNote === 'function') {
+      const preview = trimmedTask.length > 1800 ? `${trimmedTask.slice(0, 1800)}\n…（已完整送入终端）` : trimmedTask;
+      await threadsClient
+        .postThreadNote({
+          workspaceId: parsed.workspaceId,
+          roomId: parsed.roomId,
+          threadRootId: created.threadRootId,
+          text: [
+            `已启动 \`${cleanName}\`（${presetDesc}）并送入初始任务，当前正在后台执行中，首轮完成后会自动发回本线程（可随时发 \`!screen\` 查看实时进度）：`,
+            '',
+            preview,
+          ].join('\n'),
+        })
+        .catch(() => {});
+    }
+    if (typeof watchStore?.write === 'function') {
+      await watchStore
+        .write(cleanName, {
+          target: cleanName,
+          roomId: parsed.roomId,
+          threadRootId: created.threadRootId,
+          hcBin: config.hcBin || process.env.HERDR_HC_BIN || 'hc',
+          readHistoryLines: config.readHistoryLines || 200,
+          beforeText: '',
+          sentText: trimmedTask,
+          beforeStatusMsg: '',
+          lastDeliveredText: '',
+          createdAt: new Date().toISOString(),
+          bootGraceUntilMs: Date.now() + 25000,
+        })
+        .catch(() => {});
+    }
+  }
+
   const link = formatThreadLink({
     workspaceId: parsed.workspaceId,
     roomId: parsed.roomId,
     threadRootId: created.threadRootId,
     label: created.title,
   });
-  const taskNote = String(initialTask || '').trim() ? '并已送入初始任务，' : '';
+  const taskNote = trimmedTask ? '并已送入初始任务（后台执行中，完成后会自动发回该线程），' : '';
   return `已在本机拉起新会话 \`${cleanName}\`（${presetDesc} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`;
 }
 
@@ -2595,7 +2632,16 @@ function unescapeInteractionString(val) {
 
 function extractInteractionField(raw, fieldId) {
   const escaped = fieldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Match `fieldId="value"` or `"fieldId": "value"` including escaped quotes and multiline strings
+  // Kylon Interaction summaries do NOT escape raw `"` inside user-entered text/textarea values,
+  // e.g. `new_agy_task="...按"多火、多容易传播"排序..."`. Match up to the closing `"` that is
+  // followed by the next field assignment (`; fieldId=` / `, fieldId=`), the card section footer, or end-of-string.
+  const knownSiblingBoundary =
+    '(?:\\s*(?:[;,]\\s*(?:(?:new|lobby|switch|handover|menu|open_session)_[a-z0-9_]+|[a-zA-Z][a-zA-Z0-9_]{1,40})\\s*=|\\n\\nUI card content:|\\r?\\n\\s*$|\\s*$))';
+  const boundaryQuoted = raw.match(
+    new RegExp(`(?:"?${escaped}"?)\\s*(?:=|:)\\s*"([\\s\\S]*?)"(?=${knownSiblingBoundary})`)
+  );
+  if (boundaryQuoted) return unescapeInteractionString(boundaryQuoted[1]);
+
   const quoted = raw.match(new RegExp(`(?:"?${escaped}"?)\\s*(?:=|:)\\s*"((?:[^"\\\\]|\\\\.)*)"`, 's'));
   if (quoted) return unescapeInteractionString(quoted[1]);
   const bare = raw.match(new RegExp(`\\b${escaped}\\s*=\\s*([^,;\\s\\n]+)`));

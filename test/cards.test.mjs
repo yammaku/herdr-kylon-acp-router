@@ -19,6 +19,8 @@ import {
 import { compileKylonCard } from '../src/ui-cards.mjs';
 import { createAcpServer } from '../src/acp-server.mjs';
 import { loadConfig, resolveRoute } from '../src/config.mjs';
+import { createWatchStore } from '../src/watch-store.mjs';
+import { processWatchTicket } from '../bin/herdr-watchd.mjs';
 
 function collectAllFieldIds(compiled) {
   const ids = [];
@@ -224,13 +226,16 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
   };
 
   const createdThreads = [];
+  const postedThreadNotes = [];
   const mockThreads = {
     async createSessionThread(opts) {
       const threadRootId = `thr_${opts.target}`;
       createdThreads.push({ threadRootId, ...opts });
       return { threadRootId, title: opts.title };
     },
-    async postThreadNote() {},
+    async postThreadNote(note) {
+      postedThreadNotes.push(note);
+    },
   };
 
   const publishedUi = [];
@@ -306,6 +311,47 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
       '第一行\n第二行"引号"',
     ]);
     assert.equal(createdThreads[0].title, 'Performance-chief — project-coding');
+    // Verify initial task posted opening working-status note inside the new Thread AND registered a watch ticket
+    assert.equal(postedThreadNotes.length, 1);
+    assert.equal(postedThreadNotes[0].threadRootId, 'thr_performance-chief');
+    assert.match(postedThreadNotes[0].text, /正在后台执行中/);
+    assert.match(postedThreadNotes[0].text, /第一行/);
+    const watchStore = createWatchStore();
+    const watchTicket = await watchStore.read('performance-chief');
+    assert.ok(watchTicket);
+    assert.equal(watchTicket.threadRootId, 'thr_performance-chief');
+    assert.ok(watchTicket.bootGraceUntilMs > Date.now());
+
+    // Watch ticket during bootGraceUntilMs must NOT prematurely finish while CLI reports idle with empty delta
+    const bootRes = await processWatchTicket(watchTicket, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: () => ({
+        async get() {
+          return { state: 'live', turn: 0, status: { state: 'idle', msg: '' } };
+        },
+        async read() {
+          return { text: '' };
+        },
+      }),
+      notifyRunner: async () => {
+        throw new Error('should not notify during boot grace');
+      },
+      logger: () => {},
+      nowMs: Date.now(),
+    });
+    assert.equal(bootRes.action, 'booting');
+
+    // Regression: raw unescaped ASCII quotes inside multiline Kylon Interaction textarea must NOT truncate the prompt!
+    const rawQuotesInteraction =
+      'UI card summary: 在 project-coding 新建本机 Chief 会话：先选平台（Antigravity (Gemini) / Claude Code / Codex）。\n' +
+      'Interaction: Owner clicked "Antigravity (Gemini)"; new_agy_model="gemini-4-neon"; new_agy_effort="xhigh"; new_agy_perm="default"; new_agy_name="quote-test"; new_agy_task="第一段先读文档。\n\n第二段按"多火、多容易传播"排序，最后交给"各端上手"那个主题，结尾完整保留。"';
+    const parsedRawQuotes = parseNewSessionCardInteraction(rawQuotesInteraction);
+    assert.equal(parsedRawQuotes.sessionName, 'quote-test');
+    assert.equal(
+      parsedRawQuotes.initialTask,
+      '第一段先读文档。\n\n第二段按"多火、多容易传播"排序，最后交给"各端上手"那个主题，结尾完整保留。'
+    );
 
     // 3. Project Lobby with 0 unbound sessions directly shows the 3 provider modal buttons!
     const lobbyZero = await harness.sendReq({

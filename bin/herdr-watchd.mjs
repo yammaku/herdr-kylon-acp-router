@@ -288,6 +288,10 @@ export async function processWatchTicket(
 
   // Final completion: status is no longer working
   if (statusState !== 'working') {
+    // Newly spawned `!new` initial-task sessions may briefly report idle before the CLI finishes booting
+    if (!delta && Number(ticket.bootGraceUntilMs) > 0 && nowMs < Number(ticket.bootGraceUntilMs)) {
+      return { action: 'booting' };
+    }
     stabilityMap.delete(ticket.target);
     const fresh = await watchStore.read(ticket.target);
     if (!fresh || fresh.createdAt !== ticket.createdAt) {
