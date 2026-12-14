@@ -20,7 +20,7 @@ import { compileKylonCard } from '../src/ui-cards.mjs';
 import { createAcpServer } from '../src/acp-server.mjs';
 import { loadConfig, resolveRoute } from '../src/config.mjs';
 import { createWatchStore } from '../src/watch-store.mjs';
-import { processWatchTicket } from '../bin/herdr-watchd.mjs';
+import { processWatchTicket, splitNotifyChunks } from '../bin/herdr-watchd.mjs';
 
 function collectAllFieldIds(compiled) {
   const ids = [];
@@ -765,6 +765,61 @@ test('!handover bare command emits adaptive card (input for 1 route, select for 
     );
   } finally {
     harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('herdr-watchd splits long async replies (>3400 chars) cleanly at paragraph boundaries without truncation', async () => {
+  const sections = [];
+  for (let i = 1; i <= 6; i++) {
+    sections.push(`❓ **Q${i}** - 问题标题 ${i}\n${'详细说明内容测试段落。'.repeat(110)}`);
+  }
+  const longReply = sections.join('\n\n');
+  assert.ok(longReply.length > 6000);
+
+  const chunks = splitNotifyChunks(longReply, 3400);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks.every((c) => c.length <= 3400));
+  assert.equal(chunks.join('\n\n'), longReply);
+
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watch-chunk-'));
+  const watchStore = createWatchStore(join(dir, 'watches'));
+  try {
+    const ticket = await watchStore.write('chief-long', {
+      target: 'chief-long',
+      roomId: 'room_project',
+      threadRootId: 'thr_long',
+      beforeText: '',
+      sentText: '请出 Q1-Q6',
+      beforeStatusMsg: '',
+      lastDeliveredText: '',
+      createdAt: new Date().toISOString(),
+    });
+    const sent = [];
+    const res = await processWatchTicket(ticket, {
+      watchStore,
+      stabilityMap: new Map(),
+      hcClientFactory: () => ({
+        async get() {
+          return { state: 'live', turn: 1, status: { state: 'done', msg: '' } };
+        },
+        async read() {
+          return { text: `> 请出 Q1-Q6\n${longReply}` };
+        },
+      }),
+      notifyRunner: async (args) => {
+        sent.push(args);
+      },
+      logger: () => {},
+    });
+    assert.equal(res.action, 'final_delivered');
+    assert.equal(sent.length, chunks.length);
+    assert.ok(sent[0].includes('--urgent'));
+    assert.ok(!sent[1].includes('--urgent'));
+    assert.match(sent[0][3], /（1\/\d+）/);
+    assert.match(sent[sent.length - 1][3], /（\d+\/\d+）/);
+    assert.equal(sent.map((a) => a[1]).join('\n\n'), longReply);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

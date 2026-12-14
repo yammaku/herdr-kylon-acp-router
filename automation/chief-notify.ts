@@ -20,7 +20,7 @@ if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) 
 const payload = rawPayload as Record<string, unknown>;
 const eventId = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
 const source = typeof payload.source === 'string' ? payload.source.trim().slice(0, 64) : '';
-const body = typeof payload.body === 'string' ? payload.body.trim().slice(0, 4000) : '';
+const body = typeof payload.body === 'string' ? payload.body.trim().slice(0, 12000) : '';
 const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, 120) : '';
 const urgent = payload.urgent === true;
 const notifyUserId =

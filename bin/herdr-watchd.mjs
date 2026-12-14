@@ -38,6 +38,36 @@ function log(msg) {
   }
 }
 
+const PLAIN_NOTIFY_CHUNK_CHARS = 3400;
+
+/**
+ * Split long async replies cleanly at paragraph / line boundaries so no characters
+ * are ever silently truncated by downstream webhook body limits.
+ */
+export function splitNotifyChunks(text, maxChars = PLAIN_NOTIFY_CHUNK_CHARS) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const chunks = [];
+  let remaining = clean;
+  while (remaining.length > maxChars) {
+    const windowStr = remaining.slice(0, maxChars);
+    let cut = windowStr.lastIndexOf('\n\n');
+    if (cut < Math.floor(maxChars * 0.45)) {
+      cut = windowStr.lastIndexOf('\n');
+    }
+    if (cut < Math.floor(maxChars * 0.45)) {
+      cut = maxChars;
+    }
+    const piece = remaining.slice(0, cut).trimEnd();
+    if (piece) chunks.push(piece);
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 function formatNotifyBody(rawDelta, { target, turn, isFinal }) {
   const { cleanedText: afterAttach, paths } = extractAttachmentDirectives(rawDelta || '');
   const { cleanedText: bodyText, cardSpecs, cardFilePaths, htmlItems } = extractRichUiDirectives(afterAttach);
@@ -52,14 +82,12 @@ function formatNotifyBody(rawDelta, { target, turn, isFinal }) {
     hints.push(`含 ${attachmentCount} 份本地附件/HTML 预览，发 \`!last\` 可直接上传展示`);
   }
   const suffix = hints.length > 0 ? `\n\n（${hints.join('；')}。）` : '';
-  const core = (
+  const core =
     bodyText ||
-    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}）${hasRichPayload ? '' : '，发 `!last` 查看完整输出'}。` : '')
-  ).slice(0, 3500);
-  const fallbackCore = (
+    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}）${hasRichPayload ? '' : '，发 `!last` 查看完整输出'}。` : '');
+  const fallbackCore =
     bodyText ||
-    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}），发 \`!last\` 查看完整输出。` : '')
-  ).slice(0, 3500);
+    (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}），发 \`!last\` 查看完整输出。` : '');
   return {
     coreText: core,
     text: fallbackCore ? `${fallbackCore}${suffix}` : '',
@@ -179,11 +207,15 @@ async function deliverUpdate({
     }
   }
 
-  const args = [target, formatted.text, '--title', title, '--internal-watchd'];
-  if (urgent) args.push('--urgent');
-  if (threadRootId) args.push('--thread', threadRootId);
-  await notifyRunner(args);
-  return { mode: 'plain' };
+  const chunks = splitNotifyChunks(formatted.text, PLAIN_NOTIFY_CHUNK_CHARS);
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkTitle = chunks.length > 1 ? `${title}（${i + 1}/${chunks.length}）` : title;
+    const args = [target, chunks[i], '--title', chunkTitle, '--internal-watchd'];
+    if (urgent && i === 0) args.push('--urgent');
+    if (threadRootId) args.push('--thread', threadRootId);
+    await notifyRunner(args);
+  }
+  return { mode: 'plain', chunks: chunks.length };
 }
 
 /**
