@@ -49,15 +49,17 @@ Zero-LLM ACP (Agent Client Protocol) router that connects Kylon rooms and thread
 
 ## Control Commands (Zero-LLM)
 
-Inside any linked room or session thread:
+Inside any linked room or session thread (card-first on mobile, CLI fallback always available):
 
+- `!new` — Open an interactive Kylon form card in a Project Room to name a session, choose platform (`agy` / `claude` / `codex`), reasoning effort, permission mode, optional exact model, and optional initial task (also reachable via the persistent **New Chief** button in the Project Lobby card).
+- `!new <name> [agy|claude|codex] [--model <id>] [--effort <level>] [--perm <mode>] [task]` — Direct CLI form of `!new`.
+- `!menu` / `!panel` — Inside any bound session thread, open a 4-action quick control card (Switch Model, Interrupt & Send New Prompt, Fetch Latest Full Reply, Stop Current Turn with confirmation).
 - `!switch` — Open an interactive Kylon selection card to switch model (`agy` / `claude` / `codex`), reasoning effort, permission mode, or fresh vs returning-delta session in the same thread.
 - `!switch <agy|claude|codex> [--model <id>] [--effort low|medium|high|xhigh|max] [--perm bypass|auto|edits|plan|ask] [--fresh] [--force]` — Direct CLI form of `!switch`.
 - `!switch preview` — Dry-run context extraction and inspect quality/token estimate without switching.
-- `!new <name> [agy|claude|codex] [task]` — Spawn a new `hc` session in the project repo and open its dedicated thread.
 - `!open <name|address> [title]` — Attach an existing live `hc` session to a dedicated thread.
-- `!handover <old> <new> [title]` — Archive the old session's thread, open a successor thread, and link both.
-- `!sessions` / `!status` — Inspect live `hc` sessions and thread bindings.
+- `!handover` / `!handover <old> <new> [title]` — Open an interactive selection card (or run directly) to archive the old session's thread, open a successor thread, and link both.
+- `!sessions` / `!status` — Inspect live `hc` sessions and thread bindings (Project Room main timeline emits the persistent Lobby card).
 - `!bind <name|address>` / `!unbind` / `!routes` — Manage thread-to-session bindings.
 - `!last` / `!screen [lines]` — Pull the latest completed reply (with cards/attachments) or raw terminal screen.
 - `!now <prompt>` / `!stop` / `!keys <keys...>` — Interrupt immediately, stop a turn, or send keys to a blocked dialog.

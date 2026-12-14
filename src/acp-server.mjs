@@ -24,7 +24,10 @@ import {
   forwardToChief,
   renderProjectLobby,
   handleLobbyCardInteraction,
+  handleNewSessionCardInteraction,
+  handleHandoverCardInteraction,
   handleSwitchCardInteraction,
+  parseThreadMenuCardInteraction,
   formatTaggedReply,
 } from './router.mjs';
 
@@ -329,6 +332,20 @@ export function createAcpServer({
             })
           : null;
 
+        // Handle `!new` form card & Project Lobby "新建 Chief" modal submissions before lobby/shortcuts
+        const newSessionCardReply = await handleNewSessionCardInteraction(cleanUserText, {
+          config,
+          project,
+          hc,
+          parsed,
+          threadsClient,
+        });
+        if (newSessionCardReply !== null) {
+          emitAgentMessage(sessionId, newSessionCardReply);
+          sendResult(id, { stopReason: 'end_turn' });
+          return;
+        }
+
         // Handle Project Lobby attach-card submissions before shortcuts/forwarding
         const lobbyCardReply = await handleLobbyCardInteraction(cleanUserText, {
           config,
@@ -339,6 +356,20 @@ export function createAcpServer({
         });
         if (lobbyCardReply !== null) {
           emitAgentMessage(sessionId, lobbyCardReply);
+          sendResult(id, { stopReason: 'end_turn' });
+          return;
+        }
+
+        // Handle `!handover` selection card submissions
+        const handoverCardReply = await handleHandoverCardInteraction(cleanUserText, {
+          config,
+          project,
+          hc,
+          parsed,
+          threadsClient,
+        });
+        if (handoverCardReply !== null) {
+          emitAgentMessage(sessionId, handoverCardReply);
           sendResult(id, { stopReason: 'end_turn' });
           return;
         }
@@ -387,8 +418,34 @@ export function createAcpServer({
           return;
         }
 
+        // Handle `!menu` / `!panel` thread control card clicks by mapping directly to native shortcuts / `!now`
+        let effectiveUserText = cleanUserText;
+        const menuSub = parseThreadMenuCardInteraction(cleanUserText);
+        if (menuSub !== null) {
+          if (!route) {
+            emitAgentMessage(sessionId, '当前线程未绑定本机会话，无法执行快捷控制。');
+            sendResult(id, { stopReason: 'end_turn' });
+            return;
+          }
+          if (menuSub.action === 'switch') {
+            effectiveUserText = '!switch';
+          } else if (menuSub.action === 'last') {
+            effectiveUserText = '!last';
+          } else if (menuSub.action === 'stop') {
+            effectiveUserText = '!stop';
+          } else if (menuSub.action === 'now') {
+            if (!menuSub.prompt) {
+              const msg = '未填写要插队的新指令，已保持当前轮次不变。';
+              emitAgentMessage(sessionId, config.tagReplies ? formatTaggedReply(msg, route) : msg);
+              sendResult(id, { stopReason: 'end_turn' });
+              return;
+            }
+            effectiveUserText = `!now ${menuSub.prompt}`;
+          }
+        }
+
         // Check zero-LLM shortcuts first
-        const shortcutReply = await handleShortcut(cleanUserText, {
+        const shortcutReply = await handleShortcut(effectiveUserText, {
           config,
           project,
           route,
@@ -510,7 +567,7 @@ export function createAcpServer({
         }
 
         // Download & stage any inbound Kylon attachments via `hc put` before forwarding to Chief
-        let promptForChief = cleanUserText;
+        let promptForChief = effectiveUserText;
         const inboundWarnings = [];
         if (hasInboundAttachments) {
           const { staged, warnings } = await inboundAttachmentStager({
@@ -522,7 +579,7 @@ export function createAcpServer({
             logger,
           });
           inboundWarnings.push(...warnings);
-          promptForChief = appendInboundAttachmentsNote(cleanUserText, staged);
+          promptForChief = appendInboundAttachmentsNote(effectiveUserText, staged);
         }
 
         const result = await forwardToChief({

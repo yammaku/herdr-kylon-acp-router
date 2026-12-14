@@ -95,24 +95,179 @@ function getUnboundLiveRepoTerminals({ terminals, activeRoutes, project }) {
   });
 }
 
-function buildAttachSessionCard(unboundLive, roomName) {
-  if (!Array.isArray(unboundLive) || unboundLive.length === 0) return null;
+const PROVIDER_DISPLAY = {
+  agy: { label: 'Antigravity (Gemini)', desc: '使用 Gemini / Antigravity' },
+  claude: { label: 'Claude Code', desc: '使用 Claude Code' },
+  codex: { label: 'Codex', desc: '使用 OpenAI Codex' },
+};
+
+const EFFORT_OPTIONS = [
+  { value: 'default', label: '保持模型默认强度' },
+  { value: 'low', label: 'low（快速轻思考）' },
+  { value: 'medium', label: 'medium（均衡）' },
+  { value: 'high', label: 'high（深度思考）' },
+  { value: 'xhigh', label: 'xhigh（超高强度）' },
+  { value: 'max', label: 'max（最大思考预算）' },
+];
+
+const PERM_OPTIONS = [
+  { value: 'default', label: '保持预设默认（Claude / Gemini 默认免确认）' },
+  { value: 'bypass', label: 'bypass（免确认，跳过权限弹窗）' },
+  { value: 'auto', label: 'auto（自动安全策略）' },
+  { value: 'edits', label: 'edits（自动改文件，命令需确认）' },
+  { value: 'plan', label: 'plan（只读规划，不改文件）' },
+  { value: 'ask', label: 'ask（逐项弹窗确认）' },
+];
+
+function buildNewChiefFormFields({ prefix = 'new_session', config = {}, project = null } = {}) {
+  const presets = config?.spawnPresets || {};
+  const presetKeys = Object.keys(presets).length > 0 ? Object.keys(presets) : ['agy', 'claude', 'codex'];
+  const defaultPreset = (project?.defaultPreset || 'agy').toLowerCase();
+  const orderedKeys = [
+    ...presetKeys.filter((k) => k === defaultPreset),
+    ...presetKeys.filter((k) => k !== defaultPreset),
+  ];
+
+  const providerOptions = orderedKeys.map((key) => {
+    const meta = PROVIDER_DISPLAY[key] || {
+      label: presets[key]?.label || key,
+      desc: `使用 ${presets[key]?.label || key} 启动`,
+    };
+    const isDefault = key === defaultPreset;
+    return {
+      value: key,
+      label: meta.label,
+      description: isDefault ? `项目默认平台；${meta.desc}` : meta.desc,
+    };
+  });
+
+  return [
+    {
+      type: 'input',
+      fieldId: `${prefix}_name`,
+      label: '会话名称（小写字母或数字开头，如 chief4、ui-fix）',
+      placeholder: '例如 chief4 或 ui-fix',
+      maxLength: 32,
+    },
+    {
+      type: 'radio_group',
+      fieldId: `${prefix}_provider`,
+      label: '选择模型平台（不选则使用项目默认）',
+      options: providerOptions,
+    },
+    {
+      type: 'select',
+      fieldId: `${prefix}_effort`,
+      label: '思考强度（可选，不选则保持模型默认）',
+      options: EFFORT_OPTIONS,
+    },
+    {
+      type: 'select',
+      fieldId: `${prefix}_perm`,
+      label: '权限模式（可选，不选则保持预设默认）',
+      options: PERM_OPTIONS,
+    },
+    {
+      type: 'input',
+      fieldId: `${prefix}_model`,
+      label: '指定具体型号（可选，留空用默认）',
+      placeholder: '例如 gemini-4-neon-xhigh 或 claude-fable-5-2',
+      maxLength: 100,
+    },
+    {
+      type: 'textarea',
+      fieldId: `${prefix}_task`,
+      label: '初始任务（可选，留空则启动后待命）',
+      placeholder: '想让新 Chief 启动后立刻做的第一件事',
+      maxLength: 4000,
+      minRows: 2,
+      maxRows: 6,
+    },
+  ];
+}
+
+function buildNewChiefModalAction({ config = {}, project = null, style = 'secondary' } = {}) {
+  const roomLabel = project?.roomName || '本项目';
+  return {
+    actionId: 'lobby_open_new_modal',
+    label: '新建 Chief',
+    style,
+    input: {
+      presentation: 'modal',
+      title: `在 ${roomLabel} 新建 Chief 会话`,
+      description: '填写名称并选择模型平台、思考强度与权限模式；确认后会在本机仓库启动会话并自动创建专属 Thread。',
+      submitLabel: '确认并启动',
+      fields: buildNewChiefFormFields({ prefix: 'lobby_new', config, project }),
+    },
+  };
+}
+
+export function buildNewSessionCardSpec({ project = null, config = {} } = {}) {
+  const roomLabel = project?.roomName || '本项目';
+  const defaultPreset = project?.defaultPreset || 'agy';
+  const lead = `在 ${roomLabel} 新建本机 Chief 会话并自动开专属 Thread（默认平台：${defaultPreset}；提交前不会改动任何本机会话）`;
+  const blocks = [
+    { type: 'markdown', content: lead },
+    {
+      type: 'field_group',
+      fields: buildNewChiefFormFields({ prefix: 'new_session', config, project }),
+    },
+  ];
+  const actions = [
+    { type: 'button', actionId: 'new_session_confirm', label: '确认新建并启动', style: 'primary' },
+    { type: 'button', actionId: 'new_session_cancel', label: '暂不新建', style: 'secondary' },
+  ];
+  const fallbackText =
+    `在 ${roomLabel} 新建本机 Chief 会话（填写名称、选择 Antigravity / Claude Code / Codex、思考强度、权限模式与可选初始任务）。` +
+    '点「确认新建并启动」立刻拉起并开专属线程，点「暂不新建」保持现状。';
+  return { blocks, actions, fallbackText };
+}
+
+function buildAttachSessionCard(unboundLive, roomName, { config = {}, project = null } = {}) {
+  const canSpawn = Boolean(project?.repoPath);
+
+  if (!Array.isArray(unboundLive) || unboundLive.length === 0) {
+    if (!canSpawn) return null;
+    const newBtn = buildNewChiefModalAction({ config, project, style: 'primary' });
+    return {
+      question: `项目大厅快捷入口（${roomName || '本房间'}）：随时可点击下方按钮新建本机 Chief 并自动开专属 Thread，未提交前不会改动任何本机会话。`,
+      actions: [newBtn],
+      fallbackText: `项目大厅快捷入口（${roomName || '本房间'}）：点「新建 Chief」通过表单启动新会话并开专属线程。`,
+    };
+  }
 
   if (unboundLive.length === 1) {
     const t = unboundLive[0];
     const key = t.name || t.address;
     const label = t.name ? `${t.name}（${t.agent || 'agent'}）` : `${t.where || t.address}（${t.address} · ${t.agent || 'agent'}）`;
+    const actions = [
+      {
+        actionId: `open_session_direct:${key}`,
+        label: `挂载 ${label} 并开新 Thread`,
+        style: 'primary',
+        description: '直接接管这个已运行的本机会话',
+      },
+    ];
+    if (canSpawn) {
+      actions.push(buildNewChiefModalAction({ config, project, style: 'secondary' }));
+    }
+    actions.push({ actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' });
     return {
-      question: `本仓库发现 1 个尚未挂载到 ${roomName || '本房间'} 的在线会话：\`${key}\`。选择是否直接为它开一条新 Thread；未选择前保持现状。`,
-      actions: [
-        { actionId: `open_session_direct:${key}`, label: `挂载 ${label} 并开新 Thread`, style: 'primary' },
-        { actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' },
-      ],
+      question: `本仓库发现 1 个尚未挂载到 ${roomName || '本房间'} 的在线会话：\`${key}\`。随时可挂载或新建 Chief，未提交前不会改动任何本机会话。`,
+      actions,
     };
   }
 
+  const actions = [
+    { actionId: 'open_session_confirm', label: '挂载并开新 Thread', style: 'primary' },
+  ];
+  if (canSpawn) {
+    actions.push(buildNewChiefModalAction({ config, project, style: 'secondary' }));
+  }
+  actions.push({ actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' });
+
   return {
-    question: `选择要挂载到 ${roomName || '本房间'} 并新建独立 Thread 的本机会话；未选择前保持现状。`,
+    question: `选择要挂载到 ${roomName || '本房间'} 的本机会话，或直接点「新建 Chief」拉起新会话；随时可操作，未提交前不会改动任何本机会话。`,
     fieldId: 'open_session_target',
     fieldLabel: '选择未挂载的本机会话',
     options: unboundLive.slice(0, 15).map((t) => {
@@ -123,8 +278,7 @@ function buildAttachSessionCard(unboundLive, roomName) {
         .join(' · ');
       return { label: title, value: key, description: desc };
     }),
-    submitLabel: '挂载并开新 Thread',
-    cancelLabel: '暂不挂载',
+    actions,
   };
 }
 
@@ -213,13 +367,20 @@ async function openOrReuseSessionThread({ targetArg, customTitle, config, projec
 export async function handleLobbyCardInteraction(userText, { config, project, hc, parsed, threadsClient }) {
   if (!project || parsed?.threadRootId) return null;
   const raw = String(userText || '');
-  if (!/Interaction:/i.test(raw)) return null;
+  const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
+  if (!interactionMatch) return null;
+  const interactionText = interactionMatch[0];
 
-  if (/暂不挂载|open_session_cancel/i.test(raw)) {
+  // Defer Lobby "新建 Chief" modal submissions to `handleNewSessionCardInteraction`
+  if (/lobby_open_new_modal|lobby_new_name\s*=|clicked\s+"?[^"\n]*新建\s*Chief/i.test(interactionText)) {
+    return null;
+  }
+
+  if (/clicked\s+"?[^"\n]*暂不挂载|open_session_cancel/i.test(interactionText)) {
     return '已取消挂载，保持现状。';
   }
 
-  const radioMatch = raw.match(/open_session_target\s*=\s*"([^"]+)"/);
+  const radioMatch = interactionText.match(/open_session_target\s*=\s*"([^"]+)"/);
   if (radioMatch?.[1]) {
     return openOrReuseSessionThread({
       targetArg: radioMatch[1].trim(),
@@ -232,7 +393,7 @@ export async function handleLobbyCardInteraction(userText, { config, project, hc
     });
   }
 
-  const directMatch = raw.match(/open_session_direct:([A-Za-z0-9._-]+)/);
+  const directMatch = interactionText.match(/open_session_direct:([A-Za-z0-9._-]+)/);
   if (directMatch?.[1]) {
     return openOrReuseSessionThread({
       targetArg: directMatch[1].trim(),
@@ -246,7 +407,7 @@ export async function handleLobbyCardInteraction(userText, { config, project, hc
   }
 
   // Fallback for single-button click text: `User clicked "挂载 <name>（...） 并开新 Thread"`
-  const labelBtnMatch = raw.match(/clicked\s+"挂载\s+([^\s（(]+).*?并开新\s*Thread"/);
+  const labelBtnMatch = interactionText.match(/clicked\s+"挂载\s+([^\s（(]+).*?并开新\s*Thread"/);
   if (labelBtnMatch?.[1]) {
     return openOrReuseSessionThread({
       targetArg: labelBtnMatch[1].trim(),
@@ -319,13 +480,13 @@ export async function renderProjectLobby({ project, config, hc, parsed }) {
   }
 
   lines.push('');
-  lines.push('新开会话请发 `!new <会话名> [agy|claude|codex] [可选初始任务]`。');
+  lines.push('新开会话可直接点下方卡片「新建 Chief」，或发 `!new`（打开表单卡片）/ `!new <会话名> [agy|claude|codex] [可选初始任务]`。');
 
   if (archivedRoutes.length > 0) {
     lines.push(`历史已交接线程：${archivedRoutes.length} 条（发 \`!routes\` 查看完整映射）。`);
   }
 
-  const cardSpec = buildAttachSessionCard(unboundLive, project?.roomName || parsed?.roomName);
+  const cardSpec = buildAttachSessionCard(unboundLive, project?.roomName || parsed?.roomName, { config, project });
   return {
     text: lines.join('\n'),
     cardSpec,
@@ -360,11 +521,12 @@ export async function handleShortcut(
   if (cmd === '!help') {
     return [
       '可用快捷控制指令（零大模型开销，直接操控本机 herdr-core）：',
-      '- `!new <会话名> [agy|claude|codex] [可选初始任务]` — 在本机项目目录起新 `hc` 会话并自动开专属 Thread',
+      '- `!new`（弹出新建表单卡片）或 `!new <会话名> [agy|claude|codex] [--model <型号>] [--effort <强度>] [--perm <权限>] [可选初始任务]` — 在本机项目目录起新 `hc` 会话并自动开专属 Thread',
       '- `!open <名称或地址> [标题]` — 将任意已有本机 `hc` 会话（如 `chief2` 或 `t59`）挂载到新 Thread',
-      '- `!sessions` / `!status` — 查看本机 `hc` 会话与本房间 Session Thread（主时间线含一键挂载卡片）',
-      '- `!handover <旧chief> <新chief> [标题]` — 归档旧会话 Thread、为新会话开新 Thread 并互相链接',
-      '- `!switch <agy|claude|codex> [--model <型号>] [--effort <强度>] [--perm <权限>] [--fresh] [--force]` — 在当前 Thread 内原地切换底层模型并自动携带原生上下文（`!switch preview` 先预览）',
+      '- `!sessions` / `!status` — 查看本机 `hc` 会话与本房间 Session Thread（主时间线含一键挂载与「新建 Chief」卡片）',
+      '- `!handover`（弹出交接选择卡片）或 `!handover <旧chief> <新chief> [标题]` — 归档旧会话 Thread、为新会话开新 Thread 并互相链接',
+      '- `!menu` / `!panel` — 在当前 Chief 线程弹出快捷控制卡（换模型 / 插队新指令 / 拉取完整回复 / 停止轮次）',
+      '- `!switch`（弹出换模型卡片）或 `!switch <agy|claude|codex> [--model <型号>] [--effort <强度>] [--perm <权限>] [--fresh] [--force]` — 在当前 Thread 内原地切换底层模型并自动携带原生上下文（`!switch preview` 先预览）',
       '- `!bind <名称或地址>` — 在某条 Thread 内将其绑定到指定 `hc` 会话',
       '- `!unbind` — 取消当前 Thread 的会话绑定',
       '- `!routes` — 查看当前映射表中的所有 `Thread → Chief` 路由及在线状态',
@@ -377,110 +539,30 @@ export async function handleShortcut(
   }
 
   if (cmd === '!new') {
-    const sessionName = (args[0] || '').trim();
-    if (!sessionName) {
-      const presetList = Object.keys(config.spawnPresets || {}).join('|') || 'agy|claude|codex';
-      return `用法：\`!new <会话名> [${presetList}] [可选初始任务]\`（例如 \`!new ui-fix agy 帮我排查弹窗抖动\`）。`;
-    }
-    if (!VALID_SESSION_NAME_RE.test(sessionName)) {
-      return '会话名需以小写字母或数字开头，长度 1–32，仅含 `a-z`、`0-9`、`-`、`_`（例如 `chief4`、`ui-fix`）。';
-    }
-    if (!parsed?.roomId) {
-      return '未识别到当前房间 ID，无法新建会话线程。';
-    }
-    if (!project?.repoPath) {
-      return '当前房间尚未在 `routes.json` 的 `projects` 中配置项目目录（`repoPath`），无法直接拉起新会话。';
-    }
-    if (typeof hc?.run !== 'function') {
-      return '当前环境不支持通过 `hc run` 拉起新会话。';
-    }
-
-    // Reject if a live session with the same name already exists
-    let existingInfo = null;
-    try {
-      existingInfo = await hc.get(sessionName);
-    } catch {
-      existingInfo = null;
-    }
-    if (existingInfo?.state === 'live') {
-      return `本机已存在运行中的同名会话 \`${sessionName}\`；如需直接挂载它请发 \`!open ${sessionName}\`。`;
-    }
-
-    const presets = config.spawnPresets || {};
-    let presetKey = project.defaultPreset || 'agy';
-    let taskArgs = args.slice(1);
-    if (args[1] && presets[args[1].toLowerCase()]) {
-      presetKey = args[1].toLowerCase();
-      taskArgs = args.slice(2);
-    }
-    const preset = presets[presetKey];
-    if (!preset || !Array.isArray(preset.cmd) || preset.cmd.length === 0) {
-      return `未找到名为 \`${presetKey}\` 的启动预设（可用：${Object.keys(presets).join(' / ') || '无'}）。`;
-    }
-
-    const initialTask = taskArgs.join(' ').trim();
-    const argv = [...preset.cmd];
-    if (initialTask) {
-      if (preset.taskFlag) {
-        argv.push(preset.taskFlag, initialTask);
-      } else if (preset.taskPositional) {
-        argv.push(initialTask);
+    const firstArg = (args[0] || '').trim().toLowerCase();
+    if (!firstArg || firstArg === 'card' || firstArg === 'ui' || firstArg === 'menu') {
+      if (!parsed?.roomId) {
+        return '未识别到当前房间 ID，无法新建会话线程。';
       }
+      if (!project?.repoPath) {
+        return '当前房间尚未在 `routes.json` 的 `projects` 中配置项目目录（`repoPath`），无法直接拉起新会话。';
+      }
+      return {
+        text: '请在下方卡片填写新 Chief 的名称、模型平台与运行参数（也可继续用命令行写法，如 `!new chief4 claude --effort high`）。',
+        cardSpec: buildNewSessionCardSpec({ project, config }),
+      };
     }
 
-    await hc.run({
-      name: sessionName,
-      cwd: project.repoPath,
-      argv,
-      labels: {
-        kylon_room: parsed.roomId,
-        kylon_origin: 'kylon_new',
-      },
-      noParent: true,
-      bg: true,
+    const parsedNew = parseNewArgs(args, config.spawnPresets || {}, project?.defaultPreset || 'agy');
+    return spawnNewSession({
+      ...parsedNew,
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
+      bootWaitMs: handoffOptions.bootWaitMs,
     });
-
-    if (!threadsClient) {
-      return `已在本机拉起新会话 \`${sessionName}\`（${preset.label || presetKey}），但当前环境未启用自动建线程，请手动 \`!bind ${sessionName}\`。`;
-    }
-
-    const displayTitle = `${sessionName} — ${project.roomName || presetKey}`;
-    const created = await threadsClient.createSessionThread({
-      workspaceId: parsed.workspaceId,
-      roomId: parsed.roomId,
-      target: sessionName,
-      title: displayTitle,
-      agentName: preset.label || presetKey,
-      cwd: project.repoPath,
-      participants: parsed.authorId ? [parsed.authorId] : [],
-    });
-
-    await upsertRoute(config.configPath, {
-      roomId: parsed.roomId,
-      roomName: parsed.roomName || project.roomName,
-      threadRootId: created.threadRootId,
-      target: sessionName,
-      title: created.title,
-      description: `Session thread for ${sessionName} (${presetKey})`,
-    });
-
-    if (typeof hc.setLabels === 'function') {
-      await hc
-        .setLabels(sessionName, {
-          kylon_room: parsed.roomId,
-          kylon_thread: created.threadRootId,
-        })
-        .catch(() => {});
-    }
-
-    const link = formatThreadLink({
-      workspaceId: parsed.workspaceId,
-      roomId: parsed.roomId,
-      threadRootId: created.threadRootId,
-      label: created.title,
-    });
-    const taskNote = initialTask ? '并已送入初始任务，' : '';
-    return `已在本机拉起新会话 \`${sessionName}\`（${preset.label || presetKey} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`;
   }
 
   if (cmd === '!open') {
@@ -501,109 +583,61 @@ export async function handleShortcut(
   }
 
   if (cmd === '!handover') {
+    const firstArg = (args[0] || '').trim().toLowerCase();
+    if (!firstArg || firstArg === 'card' || firstArg === 'ui' || firstArg === 'menu') {
+      if (!parsed?.roomId) {
+        return '未识别到当前房间 ID，无法执行交接。';
+      }
+      const roomRoutes = listRoomThreadRoutes(config, {
+        roomId: parsed.roomId,
+        roomName: parsed.roomName || project?.roomName,
+      });
+      const activeRoutes = roomRoutes.filter((r) => !r.handedOverTo);
+      if (activeRoutes.length === 0) {
+        return '当前房间尚无活跃的 Chief 线程可供交接（可先发 `!new` 或 `!open` 创建）。';
+      }
+      let terminals = [];
+      if (typeof hc?.list === 'function') {
+        try {
+          terminals = await hc.list();
+        } catch {
+          terminals = [];
+        }
+      }
+      const liveTerminals = (terminals || []).filter((t) => {
+        if (t?.state !== 'live') return false;
+        if (project?.repoPath && !pathMatchesRepo(t.cwd, project.repoPath)) return false;
+        return Boolean(t.name || t.address);
+      });
+      if (liveTerminals.length === 0) {
+        return '本机暂无可供接棒的在线会话，请先发 `!new` 启动新会话后再交接。';
+      }
+      return {
+        text: '请在下方卡片选择要交出的旧会话与接棒的新会话（也可直接用命令行 `!handover <旧会话名> <新会话名> [标题]`）。',
+        cardSpec: buildHandoverCardSpec({
+          activeRoutes,
+          liveTerminals,
+          roomName: project?.roomName || parsed?.roomName,
+        }),
+      };
+    }
+
     const fromTarget = args[0];
     const toTarget = args[1];
     const customTitle = args.slice(2).join(' ').trim();
     if (!fromTarget || !toTarget) {
-      return '用法：`!handover <旧会话名> <新会话名> [可选标题]`（例如 `!handover chief3 chief4 接棒发版回归`）。';
+      return '用法：`!handover`（打开选择卡片）或 `!handover <旧会话名> <新会话名> [可选标题]`（例如 `!handover chief3 chief4 接棒发版回归`）。';
     }
-    if (fromTarget === toTarget) {
-      return '旧会话名与新会话名不能相同。';
-    }
-    if (!parsed?.roomId) {
-      return '未识别到当前房间 ID，无法执行交接。';
-    }
-
-    let info;
-    try {
-      info = await hc.get(toTarget);
-    } catch {
-      return `本机 herdr-core 中未找到新会话 \`${toTarget}\`，请先确认新会话已启动。`;
-    }
-    if (info.state !== 'live') {
-      return `新会话 \`${toTarget}\` 当前不是运行状态（state=${info.state}），无法交接。`;
-    }
-
-    const oldRoute = findRouteForTarget(config, {
-      roomId: parsed.roomId,
-      roomName: parsed.roomName,
-      target: fromTarget,
-    });
-
-    let existingNew = findRouteForTarget(config, {
-      roomId: parsed.roomId,
-      roomName: parsed.roomName,
-      target: toTarget,
-    });
-
-    let newThreadRootId = existingNew?.match?.threadRootId || null;
-    let newTitle = customTitle || existingNew?.title || `${toTarget} — 接棒 ${fromTarget}`;
-
-    if (!newThreadRootId) {
-      if (!threadsClient) {
-        return '当前环境未启用线程创建器，无法自动建新线程。';
-      }
-      const created = await threadsClient.createSessionThread({
-        workspaceId: parsed.workspaceId,
-        roomId: parsed.roomId,
-        target: toTarget,
-        title: newTitle,
-        agentName: info.status?.app || info.foreground?.name || '',
-        cwd: info.cwd || '',
-        fromTarget,
-        fromThreadRootId: oldRoute?.match?.threadRootId || null,
-        participants: parsed.authorId ? [parsed.authorId] : [],
-      });
-      newThreadRootId = created.threadRootId;
-      newTitle = created.title;
-    }
-
-    await upsertRoute(config.configPath, {
-      roomId: parsed.roomId,
-      roomName: parsed.roomName || project?.roomName,
-      threadRootId: newThreadRootId,
-      target: toTarget,
-      title: newTitle,
-      handedOverFrom: fromTarget,
-      description: `Session thread for ${toTarget} (handed over from ${fromTarget})`,
-    });
-
-    if (typeof hc.setLabels === 'function') {
-      await hc
-        .setLabels(toTarget, {
-          kylon_room: parsed.roomId,
-          kylon_thread: newThreadRootId,
-        })
-        .catch(() => {});
-    }
-
-    const markedOld = await markRouteHandedOver(config.configPath, {
-      roomId: parsed.roomId,
+    return executeHandover({
       fromTarget,
       toTarget,
-      toThreadRootId: newThreadRootId,
-      toTitle: newTitle,
+      customTitle,
+      config,
+      project,
+      hc,
+      parsed,
+      threadsClient,
     });
-
-    const newLink = formatThreadLink({
-      workspaceId: parsed.workspaceId,
-      roomId: parsed.roomId,
-      threadRootId: newThreadRootId,
-      label: newTitle,
-    });
-
-    if (markedOld?.match?.threadRootId && threadsClient) {
-      await threadsClient
-        .postThreadNote({
-          workspaceId: parsed.workspaceId,
-          roomId: parsed.roomId,
-          threadRootId: markedOld.match.threadRootId,
-          text: `会话 \`${fromTarget}\` 已交接给新会话 ${newLink}，本线程归档保留。`,
-        })
-        .catch(() => {});
-    }
-
-    return `已完成交接：\`${fromTarget}\` → ${newLink}。旧线程已归档并留有跳转链接，直接进入新线程继续对话即可。`;
   }
 
   if (cmd === '!bind') {
@@ -757,6 +791,21 @@ export async function handleShortcut(
 
   if (!route) {
     return '当前房间/线程未配置目标 Chief，无法执行此指令（发送 `!routes` 查看映射表）。';
+  }
+
+  if (cmd === '!menu' || cmd === '!panel') {
+    let info = null;
+    try {
+      info = await hc.get(route.target);
+    } catch {
+      info = null;
+    }
+    const provider = info ? detectProviderFromInfo(info) : 'unknown';
+    const statusLabel = info ? info.status?.state || info.state || 'live' : 'offline';
+    return {
+      text: `当前线程已绑定 \`${route.target}\`（${provider} · 状态：${statusLabel}），请直接点下方快捷控制卡操作。`,
+      cardSpec: buildThreadMenuCardSpec({ route, info }),
+    };
   }
 
   if (cmd === '!switch') {
@@ -980,17 +1029,94 @@ function stripFlagWithValue(argv, flags) {
   return out;
 }
 
-export function buildSpawnArgvForSwitch({
+/**
+ * Parse CLI arguments for `!new <name> [provider] [--model <m>] [--effort <e>] [--perm <p>] [initial task...]`.
+ */
+export function parseNewArgs(args = [], presets = {}, defaultPreset = 'agy') {
+  const sessionName = String(args[0] || '').trim();
+  let presetKey = defaultPreset || 'agy';
+  let model = '';
+  let effort = '';
+  let permission = '';
+  const taskTokens = [];
+  let providerConsumed = false;
+
+  for (let i = 1; i < args.length; i++) {
+    const raw = String(args[i] || '').trim();
+    if (!raw) continue;
+    const lower = raw.toLowerCase();
+
+    if (lower === '--model' && i + 1 < args.length) {
+      model = String(args[++i] || '').trim();
+      continue;
+    }
+    if (lower.startsWith('--model=')) {
+      model = raw.slice('--model='.length).trim();
+      continue;
+    }
+    if (lower === '--effort' && i + 1 < args.length) {
+      effort = String(args[++i] || '').trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--effort=')) {
+      effort = raw.slice('--effort='.length).trim().toLowerCase();
+      continue;
+    }
+    if ((lower === '--perm' || lower === '--permission') && i + 1 < args.length) {
+      permission = String(args[++i] || '').trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--perm=')) {
+      permission = raw.slice('--perm='.length).trim().toLowerCase();
+      continue;
+    }
+    if (lower.startsWith('--permission=')) {
+      permission = raw.slice('--permission='.length).trim().toLowerCase();
+      continue;
+    }
+
+    if (!providerConsumed && taskTokens.length === 0) {
+      const normalized = normalizeProviderAlias(raw);
+      if (presets[lower]) {
+        presetKey = lower;
+        providerConsumed = true;
+        continue;
+      }
+      if (normalized && presets[normalized]) {
+        presetKey = normalized;
+        providerConsumed = true;
+        continue;
+      }
+    }
+
+    taskTokens.push(raw);
+  }
+
+  return {
+    sessionName,
+    presetKey,
+    model,
+    effort,
+    permission,
+    initialTask: taskTokens.join(' ').trim(),
+  };
+}
+
+/**
+ * Shared provider-aware argv builder used by both `!new` and `!switch`.
+ */
+export function buildProviderLaunchArgv({
   preset,
   toProvider,
-  toTarget,
+  toTarget = '',
   model = '',
   effort = '',
   permission = '',
+  initialTask = '',
+  forSwitch = false,
 }) {
   let argv = [...(preset?.cmd || [])];
 
-  // Apply explicit permission mode override (stripping any conflicting preset permission flag first)
   const normPerm = permission ? normalizePermissionAlias(permission) : '';
   if (normPerm) {
     argv = argv.filter(
@@ -1012,7 +1138,6 @@ export function buildSpawnArgvForSwitch({
       else if (normPerm === 'auto') argv.push('--mode', 'auto');
       else if (normPerm === 'edits') argv.push('--mode', 'accept-edits');
       else if (normPerm === 'plan') argv.push('--mode', 'plan');
-      // `ask`: omit bypass/auto so agy prompts interactively
     } else if (toProvider === 'codex') {
       if (normPerm === 'bypass') argv.push('--dangerously-bypass-approvals-and-sandbox');
       else if (normPerm === 'auto') argv.push('-s', 'workspace-write', '-a', 'on-request');
@@ -1022,19 +1147,22 @@ export function buildSpawnArgvForSwitch({
     }
   }
 
-  if (toProvider === 'codex' && !argv.includes('--no-daemon')) {
-    argv.push('--no-daemon');
-  }
   let sessionUuid = null;
-  if (toProvider === 'claude') {
-    sessionUuid = randomUUID();
-    if (!argv.includes('--session-id')) {
-      argv.push('--session-id', sessionUuid);
+  if (forSwitch) {
+    if (toProvider === 'codex' && !argv.includes('--no-daemon')) {
+      argv.push('--no-daemon');
     }
-    if (!argv.includes('-n') && !argv.includes('--name')) {
-      argv.push('-n', toTarget);
+    if (toProvider === 'claude') {
+      sessionUuid = randomUUID();
+      if (!argv.includes('--session-id')) {
+        argv.push('--session-id', sessionUuid);
+      }
+      if (toTarget && !argv.includes('-n') && !argv.includes('--name')) {
+        argv.push('-n', toTarget);
+      }
     }
   }
+
   if (model) {
     argv = stripFlagWithValue(argv, ['--model', '-m']);
     argv.push('--model', model);
@@ -1047,7 +1175,543 @@ export function buildSpawnArgvForSwitch({
       argv.push('-c', `model_reasoning_effort="${effort}"`);
     }
   }
+
+  if (initialTask) {
+    if (preset?.taskFlag) {
+      argv.push(preset.taskFlag, initialTask);
+    } else if (preset?.taskPositional) {
+      argv.push(initialTask);
+    }
+  }
+
   return { argv, sessionUuid };
+}
+
+export function buildSpawnArgvForSwitch({
+  preset,
+  toProvider,
+  toTarget,
+  model = '',
+  effort = '',
+  permission = '',
+}) {
+  return buildProviderLaunchArgv({
+    preset,
+    toProvider,
+    toTarget,
+    model,
+    effort,
+    permission,
+    forSwitch: true,
+  });
+}
+
+async function spawnNewSession({
+  sessionName,
+  presetKey,
+  model = '',
+  effort = '',
+  permission = '',
+  initialTask = '',
+  config,
+  project,
+  hc,
+  parsed,
+  threadsClient,
+}) {
+  const cleanName = String(sessionName || '').trim();
+  if (!cleanName) {
+    return '未填写会话名称，请填写后再确认新建（例如 `chief4`、`ui-fix`）。';
+  }
+  if (!VALID_SESSION_NAME_RE.test(cleanName)) {
+    return '会话名需以小写字母或数字开头，长度 1–32，仅含 `a-z`、`0-9`、`-`、`_`（例如 `chief4`、`ui-fix`）。';
+  }
+  if (!parsed?.roomId) {
+    return '未识别到当前房间 ID，无法新建会话线程。';
+  }
+  if (!project?.repoPath) {
+    return '当前房间尚未在 `routes.json` 的 `projects` 中配置项目目录（`repoPath`），无法直接拉起新会话。';
+  }
+  if (typeof hc?.run !== 'function') {
+    return '当前环境不支持通过 `hc run` 拉起新会话。';
+  }
+
+  const cleanEffort = effort && effort !== 'default' ? effort.trim().toLowerCase() : '';
+  if (cleanEffort && !VALID_EFFORTS.has(cleanEffort)) {
+    return `不支持的推理强度 \`${cleanEffort}\`，可选：\`low\`、\`medium\`、\`high\`、\`xhigh\`、\`max\`。`;
+  }
+  const cleanPermRaw = permission && permission !== 'default' ? permission.trim().toLowerCase() : '';
+  const normalizedPerm = cleanPermRaw ? normalizePermissionAlias(cleanPermRaw) : '';
+  if (cleanPermRaw && !normalizedPerm) {
+    return `不支持的权限模式 \`${cleanPermRaw}\`，可选：\`bypass\`（免确认）、\`auto\`、\`edits\`（自动改文件）、\`plan\`（只读规划）、\`ask\`（逐项确认）。`;
+  }
+
+  let existingInfo = null;
+  try {
+    existingInfo = await hc.get(cleanName);
+  } catch {
+    existingInfo = null;
+  }
+  if (existingInfo?.state === 'live') {
+    return `本机已存在运行中的同名会话 \`${cleanName}\`；如需直接挂载它请发 \`!open ${cleanName}\`。`;
+  }
+
+  const presets = config.spawnPresets || {};
+  const rawKey = String(presetKey || project.defaultPreset || 'agy').trim().toLowerCase();
+  const resolvedKey = presets[rawKey] ? rawKey : normalizeProviderAlias(rawKey) || rawKey;
+  const preset = presets[resolvedKey];
+  if (!preset || !Array.isArray(preset.cmd) || preset.cmd.length === 0) {
+    return `未找到名为 \`${resolvedKey}\` 的启动预设（可用：${Object.keys(presets).join(' / ') || '无'}）。`;
+  }
+
+  const providerSlug = normalizeProviderAlias(resolvedKey) || resolvedKey;
+  const { argv } = buildProviderLaunchArgv({
+    preset,
+    toProvider: providerSlug,
+    toTarget: cleanName,
+    model: String(model || '').trim(),
+    effort: cleanEffort,
+    permission: normalizedPerm,
+    initialTask: String(initialTask || '').trim(),
+    forSwitch: false,
+  });
+
+  await hc.run({
+    name: cleanName,
+    cwd: project.repoPath,
+    argv,
+    labels: {
+      kylon_room: parsed.roomId,
+      kylon_origin: 'kylon_new',
+    },
+    noParent: true,
+    bg: true,
+  });
+
+  const extraTags = [
+    String(model || '').trim(),
+    cleanEffort ? `effort=${cleanEffort}` : '',
+    normalizedPerm ? `perm=${normalizedPerm}` : '',
+  ].filter(Boolean);
+  const presetDesc = extraTags.length > 0
+    ? `${preset.label || resolvedKey} / ${extraTags.join(', ')}`
+    : preset.label || resolvedKey;
+
+  if (!threadsClient) {
+    return `已在本机拉起新会话 \`${cleanName}\`（${presetDesc}），但当前环境未启用自动建线程，请手动 \`!bind ${cleanName}\`。`;
+  }
+
+  const displayTitle = `${cleanName} — ${project.roomName || resolvedKey}`;
+  const created = await threadsClient.createSessionThread({
+    workspaceId: parsed.workspaceId,
+    roomId: parsed.roomId,
+    target: cleanName,
+    title: displayTitle,
+    agentName: preset.label || resolvedKey,
+    cwd: project.repoPath,
+    participants: parsed.authorId ? [parsed.authorId] : [],
+  });
+
+  await upsertRoute(config.configPath, {
+    roomId: parsed.roomId,
+    roomName: parsed.roomName || project.roomName,
+    threadRootId: created.threadRootId,
+    target: cleanName,
+    title: created.title,
+    description: `Session thread for ${cleanName} (${resolvedKey})`,
+  });
+
+  if (typeof hc.setLabels === 'function') {
+    await hc
+      .setLabels(cleanName, {
+        kylon_room: parsed.roomId,
+        kylon_thread: created.threadRootId,
+      })
+      .catch(() => {});
+  }
+
+  const link = formatThreadLink({
+    workspaceId: parsed.workspaceId,
+    roomId: parsed.roomId,
+    threadRootId: created.threadRootId,
+    label: created.title,
+  });
+  const taskNote = String(initialTask || '').trim() ? '并已送入初始任务，' : '';
+  return `已在本机拉起新会话 \`${cleanName}\`（${presetDesc} · \`${project.repoPath}\`），${taskNote}专属线程已就绪：${link}。`;
+}
+
+async function executeHandover({ fromTarget, toTarget, customTitle = '', config, project, hc, parsed, threadsClient }) {
+  if (!fromTarget || !toTarget) {
+    return '请同时选择或填写旧会话与接棒的新会话。';
+  }
+  if (fromTarget === toTarget) {
+    return '旧会话名与新会话名不能相同。';
+  }
+  if (!parsed?.roomId) {
+    return '未识别到当前房间 ID，无法执行交接。';
+  }
+
+  let info;
+  try {
+    info = await hc.get(toTarget);
+  } catch {
+    return `本机 herdr-core 中未找到新会话 \`${toTarget}\`，请先确认新会话已启动。`;
+  }
+  if (info.state !== 'live') {
+    return `新会话 \`${toTarget}\` 当前不是运行状态（state=${info.state}），无法交接。`;
+  }
+
+  const oldRoute = findRouteForTarget(config, {
+    roomId: parsed.roomId,
+    roomName: parsed.roomName,
+    target: fromTarget,
+  });
+
+  const existingNew = findRouteForTarget(config, {
+    roomId: parsed.roomId,
+    roomName: parsed.roomName,
+    target: toTarget,
+  });
+
+  let newThreadRootId = existingNew?.match?.threadRootId || null;
+  let newTitle = customTitle || existingNew?.title || `${toTarget} — 接棒 ${fromTarget}`;
+
+  if (!newThreadRootId) {
+    if (!threadsClient) {
+      return '当前环境未启用线程创建器，无法自动建新线程。';
+    }
+    const created = await threadsClient.createSessionThread({
+      workspaceId: parsed.workspaceId,
+      roomId: parsed.roomId,
+      target: toTarget,
+      title: newTitle,
+      agentName: info.status?.app || info.foreground?.name || '',
+      cwd: info.cwd || '',
+      fromTarget,
+      fromThreadRootId: oldRoute?.match?.threadRootId || null,
+      participants: parsed.authorId ? [parsed.authorId] : [],
+    });
+    newThreadRootId = created.threadRootId;
+    newTitle = created.title;
+  }
+
+  await upsertRoute(config.configPath, {
+    roomId: parsed.roomId,
+    roomName: parsed.roomName || project?.roomName,
+    threadRootId: newThreadRootId,
+    target: toTarget,
+    title: newTitle,
+    handedOverFrom: fromTarget,
+    description: `Session thread for ${toTarget} (handed over from ${fromTarget})`,
+  });
+
+  if (typeof hc.setLabels === 'function') {
+    await hc
+      .setLabels(toTarget, {
+        kylon_room: parsed.roomId,
+        kylon_thread: newThreadRootId,
+      })
+      .catch(() => {});
+  }
+
+  const markedOld = await markRouteHandedOver(config.configPath, {
+    roomId: parsed.roomId,
+    fromTarget,
+    toTarget,
+    toThreadRootId: newThreadRootId,
+    toTitle: newTitle,
+  });
+
+  const newLink = formatThreadLink({
+    workspaceId: parsed.workspaceId,
+    roomId: parsed.roomId,
+    threadRootId: newThreadRootId,
+    label: newTitle,
+  });
+
+  if (markedOld?.match?.threadRootId && threadsClient) {
+    await threadsClient
+      .postThreadNote({
+        workspaceId: parsed.workspaceId,
+        roomId: parsed.roomId,
+        threadRootId: markedOld.match.threadRootId,
+        text: `会话 \`${fromTarget}\` 已交接给新会话 ${newLink}，本线程归档保留。`,
+      })
+      .catch(() => {});
+  }
+
+  return `已完成交接：\`${fromTarget}\` → ${newLink}。旧线程已归档并留有跳转链接，直接进入新线程继续对话即可。`;
+}
+
+export function buildHandoverCardSpec({ activeRoutes = [], liveTerminals = [], roomName = '' } = {}) {
+  const fromField =
+    activeRoutes.length >= 2
+      ? {
+          type: 'select',
+          fieldId: 'handover_from',
+          label: '交出工作的旧会话',
+          options: activeRoutes.slice(0, 25).map((r) => ({
+            value: r.target,
+            label: `${r.target}（${r.title || r.target}）`,
+          })),
+        }
+      : {
+          type: 'input',
+          fieldId: 'handover_from',
+          label: '交出工作的旧会话（当前活跃会话已自动填入）',
+          defaultValue: activeRoutes[0]?.target || '',
+          maxLength: 64,
+        };
+
+  const toOptions = liveTerminals.slice(0, 25).map((t) => {
+    const key = t.name || t.address;
+    const label = `${key}（${[t.agent || 'agent', t.status || 'live'].filter(Boolean).join(' · ')}）`;
+    return { value: key, label };
+  });
+
+  const toField =
+    toOptions.length >= 2
+      ? {
+          type: 'select',
+          fieldId: 'handover_to',
+          label: '接棒的新会话',
+          options: toOptions,
+        }
+      : {
+          type: 'input',
+          fieldId: 'handover_to',
+          label: '接棒的新会话（可改填其他在线会话名）',
+          defaultValue: toOptions[0]?.value || '',
+          placeholder: '例如 chief4',
+          maxLength: 64,
+        };
+
+  const lead = `将 ${roomName || '本房间'} 的旧会话线程正式交接给新会话（旧线程将自动归档并留跳转链接；随时可提交，未提交前不会改动任何会话）`;
+  const blocks = [
+    { type: 'markdown', content: lead },
+    {
+      type: 'field_group',
+      fields: [
+        fromField,
+        toField,
+        {
+          type: 'input',
+          fieldId: 'handover_title',
+          label: '新线程标题（可选，留空自动命名）',
+          placeholder: '例如 chief4 — 接棒发版回归',
+          maxLength: 100,
+        },
+      ],
+    },
+  ];
+  const actions = [
+    { type: 'button', actionId: 'handover_confirm', label: '确认交接并归档旧线程', style: 'primary' },
+    { type: 'button', actionId: 'handover_cancel', label: '暂不交接', style: 'secondary' },
+  ];
+  const fallbackText =
+    `将 ${roomName || '本房间'} 的旧会话交接给新会话并归档旧线程。` +
+    '选择交出工作的旧会话、接棒的新会话与可选标题后点「确认交接并归档旧线程」，点「暂不交接」保持现状。';
+
+  return { blocks, actions, fallbackText };
+}
+
+export function buildThreadMenuCardSpec({ route = {}, info = null } = {}) {
+  const target = route?.target || 'unknown';
+  const provider = info ? detectProviderFromInfo(info) : 'unknown';
+  const statusLabel = info ? info.status?.state || info.state || 'live' : 'offline';
+  const lead = `当前线程会话快捷控制（会话：${target} · 平台：${provider} · 状态：${statusLabel}；随时可操作，未点击前不会改动任何会话）`;
+
+  const blocks = [{ type: 'markdown', content: lead }];
+  const actions = [
+    { type: 'button', actionId: 'menu_switch', label: '切换底层模型', style: 'secondary' },
+    {
+      type: 'button',
+      actionId: 'menu_now',
+      label: '打断并插队新指令',
+      style: 'secondary',
+      input: {
+        presentation: 'inline',
+        title: '立刻打断并插队新指令',
+        description: '如果 Chief 当前正忙，会先中断当前轮次，再立刻把这条指令送入终端。',
+        submitLabel: '立刻发送',
+        fields: [
+          {
+            type: 'textarea',
+            fieldId: 'menu_now_prompt',
+            label: '要立刻执行的新指令',
+            placeholder: '输入要插队执行的指令内容',
+            maxLength: 4000,
+            minRows: 2,
+            maxRows: 6,
+          },
+        ],
+      },
+    },
+    { type: 'button', actionId: 'menu_last', label: '拉取最新完整回复', style: 'secondary' },
+    {
+      type: 'button',
+      actionId: 'menu_stop',
+      label: '停止当前轮次',
+      style: 'danger',
+      confirm: {
+        title: '确认停止当前轮次？',
+        description: `将向 ${target} 发送中断信号（hc interrupt），正在执行的步骤会被中止。`,
+        confirmLabel: '确认停止',
+      },
+    },
+  ];
+  const fallbackText =
+    `当前线程会话快捷控制（${target} / ${provider}，状态：${statusLabel}）。` +
+    '可选操作：切换底层模型、打断并插队新指令、拉取最新完整回复、停止当前轮次。';
+  return { blocks, actions, fallbackText };
+}
+
+export function parseNewSessionCardInteraction(userText) {
+  const raw = String(userText || '');
+  const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
+  if (!interactionMatch) return null;
+  const interactionText = interactionMatch[0];
+
+  const isInlineNewCard =
+    /新建本机\s*Chief\s*会话|new_session_(?:name|provider|effort|perm|model|task|confirm|cancel)|确认新建并启动|暂不新建/.test(
+      raw
+    );
+  const isLobbyNewModal =
+    /lobby_open_new_modal|lobby_new_(?:name|provider|effort|perm|model|task)|clicked\s+"?[^"\n]*新建\s*Chief/i.test(
+      interactionText
+    );
+  if (!isInlineNewCard && !isLobbyNewModal) return null;
+
+  if (/clicked\s+"?[^"\n]*暂不新建|new_session_cancel/i.test(interactionText)) {
+    return { action: 'cancel' };
+  }
+
+  if (isLobbyNewModal) {
+    return {
+      action: 'confirm',
+      source: 'lobby_modal',
+      sessionName: extractInteractionField(interactionText, 'lobby_new_name'),
+      provider: extractInteractionField(interactionText, 'lobby_new_provider'),
+      effort: extractInteractionField(interactionText, 'lobby_new_effort'),
+      permission: extractInteractionField(interactionText, 'lobby_new_perm'),
+      model: extractInteractionField(interactionText, 'lobby_new_model'),
+      initialTask: extractInteractionField(interactionText, 'lobby_new_task'),
+    };
+  }
+
+  if (/clicked\s+"?[^"\n]*确认新建并启动|new_session_confirm/i.test(interactionText)) {
+    return {
+      action: 'confirm',
+      source: 'new_card',
+      sessionName: extractInteractionField(interactionText, 'new_session_name'),
+      provider: extractInteractionField(interactionText, 'new_session_provider'),
+      effort: extractInteractionField(interactionText, 'new_session_effort'),
+      permission: extractInteractionField(interactionText, 'new_session_perm'),
+      model: extractInteractionField(interactionText, 'new_session_model'),
+      initialTask: extractInteractionField(interactionText, 'new_session_task'),
+    };
+  }
+
+  return null;
+}
+
+export async function handleNewSessionCardInteraction(
+  userText,
+  { config, project, hc, parsed, threadsClient } = {}
+) {
+  const sub = parseNewSessionCardInteraction(userText);
+  if (!sub) return null;
+  if (sub.action === 'cancel') {
+    return '已取消新建会话，保持现状。';
+  }
+  return spawnNewSession({
+    sessionName: sub.sessionName,
+    presetKey: sub.provider || project?.defaultPreset || 'agy',
+    model: sub.model,
+    effort: sub.effort,
+    permission: sub.permission,
+    initialTask: sub.initialTask,
+    config,
+    project,
+    hc,
+    parsed,
+    threadsClient,
+  });
+}
+
+export function parseHandoverCardInteraction(userText) {
+  const raw = String(userText || '');
+  const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
+  if (!interactionMatch) return null;
+  const interactionText = interactionMatch[0];
+
+  const isHandoverCard =
+    /旧会话线程正式交接给新会话|handover_(?:from|to|title|confirm|cancel)|确认交接并归档旧线程|暂不交接/.test(raw);
+  if (!isHandoverCard) return null;
+
+  if (/clicked\s+"?[^"\n]*暂不交接|handover_cancel/i.test(interactionText)) {
+    return { action: 'cancel' };
+  }
+  if (/clicked\s+"?[^"\n]*确认交接并归档旧线程|handover_confirm/i.test(interactionText)) {
+    return {
+      action: 'confirm',
+      fromTarget: extractInteractionField(interactionText, 'handover_from'),
+      toTarget: extractInteractionField(interactionText, 'handover_to'),
+      customTitle: extractInteractionField(interactionText, 'handover_title'),
+    };
+  }
+  return null;
+}
+
+export async function handleHandoverCardInteraction(
+  userText,
+  { config, project, hc, parsed, threadsClient } = {}
+) {
+  const sub = parseHandoverCardInteraction(userText);
+  if (!sub) return null;
+  if (sub.action === 'cancel') {
+    return '已取消会话交接，保持现状。';
+  }
+  return executeHandover({
+    fromTarget: sub.fromTarget,
+    toTarget: sub.toTarget,
+    customTitle: sub.customTitle,
+    config,
+    project,
+    hc,
+    parsed,
+    threadsClient,
+  });
+}
+
+export function parseThreadMenuCardInteraction(userText) {
+  const raw = String(userText || '');
+  const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
+  if (!interactionMatch) return null;
+  const interactionText = interactionMatch[0];
+
+  const isMenuCard =
+    /当前线程会话快捷控制|menu_(?:switch|now|last|stop|now_prompt)|切换底层模型|打断并插队新指令|拉取最新完整回复|停止当前轮次/.test(
+      raw
+    );
+  if (!isMenuCard) return null;
+
+  if (/clicked\s+"?[^"\n]*切换底层模型|menu_switch/i.test(interactionText)) {
+    return { action: 'switch' };
+  }
+  if (/clicked\s+"?[^"\n]*打断并插队新指令|menu_now\b|menu_now_prompt\s*=/i.test(interactionText)) {
+    return {
+      action: 'now',
+      prompt: extractInteractionField(interactionText, 'menu_now_prompt'),
+    };
+  }
+  if (/clicked\s+"?[^"\n]*拉取最新完整回复|menu_last/i.test(interactionText)) {
+    return { action: 'last' };
+  }
+  if (/clicked\s+"?[^"\n]*停止当前轮次|menu_stop/i.test(interactionText)) {
+    return { action: 'stop' };
+  }
+  return null;
 }
 
 async function waitBrieflyForBoot(hc, target, maxWaitMs = 8000) {
@@ -1441,12 +2105,6 @@ async function handleSwitchCommand({
   return summaryLines.join('\n');
 }
 
-const PROVIDER_DISPLAY = {
-  agy: { label: 'Antigravity (Gemini)', desc: '切换到 Gemini / Antigravity' },
-  claude: { label: 'Claude Code', desc: '切换到 Claude Code' },
-  codex: { label: 'Codex', desc: '切换到 OpenAI Codex' },
-};
-
 /**
  * Build a mobile-friendly native Kylon UI card for selecting target provider,
  * reasoning effort, permission mode, reuse vs fresh session, and optional exact model.
@@ -1468,7 +2126,7 @@ export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route 
       desc: `切换到 ${presets[key]?.label || key}`,
     };
     const parked = parkedMap[key];
-    let description = meta.desc;
+    let description = meta.desc.replace(/^使用 /, '切换到 ');
     if (key === oldProvider) {
       description = `当前正在使用（${oldTarget}）；配合「新开空白会话」或修改强度/权限可同家重开`;
     } else if (parked?.target && parked.target !== oldTarget) {
@@ -1498,34 +2156,20 @@ export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route 
           type: 'select',
           fieldId: 'switch_effort',
           label: '思考强度（可选，不选则保持默认）',
-          options: [
-            { value: 'default', label: '保持模型默认强度（推荐）' },
-            { value: 'low', label: 'low（快速轻思考）' },
-            { value: 'medium', label: 'medium（均衡）' },
-            { value: 'high', label: 'high（深度思考）' },
-            { value: 'xhigh', label: 'xhigh（超高强度）' },
-            { value: 'max', label: 'max（最大思考预算）' },
-          ],
+          options: EFFORT_OPTIONS,
         },
         {
           type: 'select',
           fieldId: 'switch_perm',
           label: '权限模式（可选，不选则保持预设默认）',
-          options: [
-            { value: 'default', label: '保持预设默认（Claude / Gemini 默认免确认）' },
-            { value: 'bypass', label: 'bypass（免确认，dangerously-skip-permissions）' },
-            { value: 'auto', label: 'auto（自动安全策略）' },
-            { value: 'edits', label: 'edits（自动改文件，命令需确认）' },
-            { value: 'plan', label: 'plan（只读规划，不改文件）' },
-            { value: 'ask', label: 'ask（逐项弹窗确认）' },
-          ],
+          options: PERM_OPTIONS,
         },
         {
           type: 'select',
           fieldId: 'switch_mode',
           label: '会话方式（可选，不选则优先增量切回）',
           options: [
-            { value: 'reuse', label: '优先增量切回停泊会话（推荐，首次自动新开）' },
+            { value: 'reuse', label: '优先增量切回停泊会话（首次自动新开）' },
             { value: 'fresh', label: '强制新开空白会话（灌入最新交接）' },
           ],
         },
@@ -1554,11 +2198,21 @@ export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route 
   return { blocks, actions, fallbackText };
 }
 
+function unescapeInteractionString(val) {
+  return String(val || '')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
 function extractInteractionField(raw, fieldId) {
   const escaped = fieldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Match `fieldId="value"` or `"fieldId": "value"`
-  const quoted = raw.match(new RegExp(`(?:"?${escaped}"?)\\s*(?:=|:)\\s*"([^"]*)"`));
-  if (quoted) return quoted[1].trim();
+  // Match `fieldId="value"` or `"fieldId": "value"` including escaped quotes and multiline strings
+  const quoted = raw.match(new RegExp(`(?:"?${escaped}"?)\\s*(?:=|:)\\s*"((?:[^"\\\\]|\\\\.)*)"`, 's'));
+  if (quoted) return unescapeInteractionString(quoted[1]);
   const bare = raw.match(new RegExp(`\\b${escaped}\\s*=\\s*([^,;\\s\\n]+)`));
   if (bare) return bare[1].trim();
   return '';

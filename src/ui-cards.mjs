@@ -409,12 +409,22 @@ export function compileKylonCard(spec) {
   if (Array.isArray(spec?.actions) && spec.actions.length > 0) {
     for (const a of spec.actions.slice(0, 4)) {
       if (!a?.label) continue;
-      actions.push({
+      const btn = {
         type: 'button',
         actionId: String(a.actionId || `action_${actions.length + 1}`),
         label: String(a.label),
         style: a.style === 'danger' || a.style === 'secondary' ? a.style : 'primary',
-      });
+      };
+      if (a.description && typeof a.description === 'string') {
+        btn.description = a.description.trim();
+      }
+      if (a.confirm && typeof a.confirm === 'object') {
+        btn.confirm = a.confirm;
+      }
+      if (a.input && typeof a.input === 'object') {
+        btn.input = a.input;
+      }
+      actions.push(btn);
     }
   } else {
     actions.push({

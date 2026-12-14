@@ -1,0 +1,671 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import {
+  parseNewArgs,
+  buildProviderLaunchArgv,
+  buildNewSessionCardSpec,
+  buildHandoverCardSpec,
+  buildThreadMenuCardSpec,
+  parseNewSessionCardInteraction,
+  parseHandoverCardInteraction,
+  parseThreadMenuCardInteraction,
+  renderProjectLobby,
+} from '../src/router.mjs';
+import { compileKylonCard } from '../src/ui-cards.mjs';
+import { createAcpServer } from '../src/acp-server.mjs';
+import { loadConfig, resolveRoute } from '../src/config.mjs';
+
+function collectAllFieldIds(compiled) {
+  const ids = [];
+  for (const b of compiled.blocks || []) {
+    if (b?.type === 'field_group' && Array.isArray(b.fields)) {
+      for (const f of b.fields) {
+        if (f?.fieldId) ids.push(f.fieldId);
+      }
+    }
+  }
+  for (const a of compiled.actions || []) {
+    if (a?.input && Array.isArray(a.input.fields)) {
+      for (const f of a.input.fields) {
+        if (f?.fieldId) ids.push(f.fieldId);
+      }
+    }
+  }
+  return ids;
+}
+
+function createJsonRpcHarness(serverOptions) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const received = [];
+  let buf = '';
+  output.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let idx;
+    while ((idx = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line) received.push(JSON.parse(line));
+    }
+  });
+  const server = createAcpServer({
+    input,
+    output,
+    logger: () => {},
+    ...serverOptions,
+  });
+  const rl = server.start();
+
+  const sendReq = async (obj) => {
+    const startLen = received.length;
+    input.write(JSON.stringify(obj) + '\n');
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      const resp = received.slice(startLen).find((m) => m.id === obj.id);
+      if (resp) {
+        return {
+          resp,
+          notifications: received.slice(startLen).filter((m) => m.id === undefined),
+        };
+      }
+    }
+    throw new Error(`Timeout id=${obj.id}`);
+  };
+
+  return {
+    sendReq,
+    close() {
+      rl.close();
+      input.end();
+    },
+  };
+}
+
+test('parseNewArgs & buildProviderLaunchArgv translate --model, --effort, --perm identically across agy, claude, codex', () => {
+  const presets = {
+    agy: { label: 'Antigravity', cmd: ['agy', '--dangerously-skip-permissions'], taskPositional: true },
+    claude: { label: 'Claude Code', cmd: ['claude', '--dangerously-skip-permissions'], taskPositional: true },
+    codex: { label: 'Codex', cmd: ['codex', '--full-auto'], taskPositional: true },
+  };
+
+  const parsed = parseNewArgs(
+    ['chief5', 'claude', '--model', 'claude-sonnet-4-5', '--effort=high', '--perm', 'plan', '审查', 'PR', '#42'],
+    presets,
+    'agy'
+  );
+  assert.deepEqual(parsed, {
+    sessionName: 'chief5',
+    presetKey: 'claude',
+    model: 'claude-sonnet-4-5',
+    effort: 'high',
+    permission: 'plan',
+    initialTask: '审查 PR #42',
+  });
+
+  const claudeArgv = buildProviderLaunchArgv({
+    preset: presets.claude,
+    toProvider: 'claude',
+    model: parsed.model,
+    effort: parsed.effort,
+    permission: parsed.permission,
+    initialTask: parsed.initialTask,
+  }).argv;
+  assert.deepEqual(claudeArgv, [
+    'claude',
+    '--permission-mode',
+    'plan',
+    '--model',
+    'claude-sonnet-4-5',
+    '--effort',
+    'high',
+    '审查 PR #42',
+  ]);
+
+  const codexArgv = buildProviderLaunchArgv({
+    preset: presets.codex,
+    toProvider: 'codex',
+    effort: 'xhigh',
+    permission: 'bypass',
+    initialTask: '修单测',
+  }).argv;
+  assert.deepEqual(codexArgv, [
+    'codex',
+    '--dangerously-bypass-approvals-and-sandbox',
+    '-c',
+    'model_reasoning_effort="xhigh"',
+    '修单测',
+  ]);
+
+  const agyArgv = buildProviderLaunchArgv({
+    preset: presets.agy,
+    toProvider: 'agy',
+    effort: 'medium',
+    permission: 'edits',
+  }).argv;
+  assert.deepEqual(agyArgv, ['agy', '--mode', 'accept-edits', '--effort', 'medium']);
+});
+
+test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card parsers enforce unique fieldIds and strict Interaction slicing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-new-card-'));
+  const cfgPath = join(dir, 'routes.json');
+  await writeFile(
+    cfgPath,
+    JSON.stringify({
+      hcBin: 'mock-hc',
+      defaultMode: 'reply',
+      allowedUserIds: ['user_owner'],
+      spawnPresets: {
+        agy: { label: 'Antigravity', cmd: ['agy', '--dangerously-skip-permissions'], taskPositional: true },
+        claude: { label: 'Claude Code', cmd: ['claude', '--dangerously-skip-permissions'], taskPositional: true },
+        codex: { label: 'Codex', cmd: ['codex', '--full-auto'], taskPositional: true },
+      },
+      projects: [
+        { roomId: 'room_project', roomName: 'project-coding', repoPath: '/tmp/demo-repo', defaultPreset: 'agy' },
+      ],
+      routes: [
+        {
+          id: 'r1',
+          match: { roomId: 'room_project', roomName: 'project-coding', threadRootId: 'thr_c1' },
+          target: 'chief1',
+          title: 'chief1 — Demo',
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  const runCalls = [];
+  let liveTerminals = [{ name: 'chief1', state: 'live', cwd: '/tmp/demo-repo', agent: 'antigravity', status: 'idle' }];
+  const mockHc = {
+    async list() {
+      return liveTerminals;
+    },
+    async get(target) {
+      const hit = liveTerminals.find((t) => t.name === target);
+      if (!hit) throw new Error('not found');
+      return { ...hit, status: { state: hit.status, app: hit.agent } };
+    },
+    async run(opts) {
+      runCalls.push(opts);
+      liveTerminals.push({ name: opts.name, state: 'live', cwd: opts.cwd, agent: 'claude-code', status: 'idle' });
+      return { ok: true };
+    },
+    async setLabels() {},
+  };
+
+  const createdThreads = [];
+  const mockThreads = {
+    async createSessionThread(opts) {
+      const threadRootId = `thr_${opts.target}`;
+      createdThreads.push({ threadRootId, ...opts });
+      return { threadRootId, title: opts.title };
+    },
+    async postThreadNote() {},
+  };
+
+  const publishedUi = [];
+  const harness = createJsonRpcHarness({
+    configPath: cfgPath,
+    hcClientFactory: () => mockHc,
+    threadsClientFactory: () => mockThreads,
+    richUiPublisher: async (payload) => {
+      publishedUi.push(payload);
+      return { htmlPublished: 0, cardsPublished: payload.cardSpecs.length, warnings: [] };
+    },
+  });
+
+  try {
+    await harness.sendReq({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+    const sess = await harness.sendReq({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir } });
+    const sid = sess.resp.result.sessionId;
+
+    // 1. Bare `!new` in Project Room emits native 6-field form card
+    const newCardRes = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text: '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_new_1\n[User Request]\nAuthor: Owner (human, `user_owner`)\n!new',
+        }],
+      },
+    });
+    assert.match(newCardRes.notifications[0].params.update.content.text, /请在下方卡片填写/);
+    assert.equal(publishedUi.length, 1);
+    const compiledNew = compileKylonCard(publishedUi[0].cardSpecs[0]);
+    const newIds = collectAllFieldIds(compiledNew);
+    assert.equal(new Set(newIds).size, newIds.length);
+    assert.deepEqual(newIds, [
+      'new_session_name',
+      'new_session_provider',
+      'new_session_effort',
+      'new_session_perm',
+      'new_session_model',
+      'new_session_task',
+    ]);
+
+    // 2. Submitting `!new` card spawns session with exact flags + multiline task
+    const submitNew = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_new_2\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 在 project-coding 新建本机 Chief 会话。点「确认新建并启动」立刻拉起，点「暂不新建」保持现状。\n' +
+            'Interaction: Owner clicked "确认新建并启动"; new_session_name="chief4", new_session_provider="claude", new_session_effort="high", new_session_perm="edits", new_session_model="claude-sonnet-4-5", new_session_task="第一行\\n第二行\\"引号\\""',
+        }],
+      },
+    });
+    assert.match(submitNew.notifications[0].params.update.content.text, /已在本机拉起新会话 `chief4`/);
+    assert.match(submitNew.notifications[0].params.update.content.text, /threads\/thr_chief4/);
+    assert.equal(runCalls.length, 1);
+    assert.deepEqual(runCalls[0].argv, [
+      'claude',
+      '--permission-mode',
+      'acceptEdits',
+      '--model',
+      'claude-sonnet-4-5',
+      '--effort',
+      'high',
+      '第一行\n第二行"引号"',
+    ]);
+
+    // 3. Project Lobby with 0 unbound sessions STILL emits a card with "新建 Chief" modal button!
+    const lobbyZero = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text: '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_lobby_0\n[User Request]\nAuthor: Owner (human, `user_owner`)\n!sessions',
+        }],
+      },
+    });
+    assert.match(lobbyZero.notifications[0].params.update.content.text, /新建 Chief/);
+    assert.equal(publishedUi.length, 2);
+    const compiledLobbyZero = compileKylonCard(publishedUi[1].cardSpecs[0]);
+    assert.equal(compiledLobbyZero.actions.length, 1);
+    assert.equal(compiledLobbyZero.actions[0].actionId, 'lobby_open_new_modal');
+    assert.equal(compiledLobbyZero.actions[0].input.presentation, 'modal');
+    const zeroIds = collectAllFieldIds(compiledLobbyZero);
+    assert.equal(new Set(zeroIds).size, zeroIds.length);
+
+    // 4. Submitting Lobby "新建 Chief" modal spawns chief5 directly
+    const submitModal = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_lobby_modal\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 项目大厅快捷入口（project-coding）：点「新建 Chief」启动新会话。\n' +
+            'Interaction: Owner clicked "新建 Chief"; lobby_new_name="chief5", lobby_new_provider="codex", lobby_new_effort="xhigh", lobby_new_perm="bypass"',
+        }],
+      },
+    });
+    assert.match(submitModal.notifications[0].params.update.content.text, /已在本机拉起新会话 `chief5`/);
+    assert.equal(runCalls.length, 2);
+    assert.deepEqual(runCalls[1].argv, [
+      'codex',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '-c',
+      'model_reasoning_effort="xhigh"',
+    ]);
+
+    // 5. Lobby with 2 unbound sessions keeps open_session_target AND adds modal with all unique fieldIds
+    liveTerminals.push(
+      { name: 'unbound1', state: 'live', cwd: '/tmp/demo-repo', agent: 'antigravity', status: 'idle' },
+      { name: 'unbound2', state: 'live', cwd: '/tmp/demo-repo', agent: 'claude-code', status: 'idle' }
+    );
+    const cfgLatest = await loadConfig(cfgPath);
+    const lobbyTwo = await renderProjectLobby({
+      project: cfgLatest.projects[0],
+      config: cfgLatest,
+      hc: mockHc,
+      parsed: { workspaceId: 'ws1', roomId: 'room_project', roomName: 'project-coding' },
+    });
+    const compiledLobbyTwo = compileKylonCard(lobbyTwo.cardSpec);
+    const twoIds = collectAllFieldIds(compiledLobbyTwo);
+    assert.equal(new Set(twoIds).size, twoIds.length);
+    assert.ok(twoIds.includes('open_session_target'));
+    assert.ok(twoIds.includes('lobby_new_name'));
+
+    // Cancel `!new` card does not false-trigger when summary mentions both labels
+    const cancelParsed = parseNewSessionCardInteraction(
+      'UI card summary: 点「确认新建并启动」立刻拉起，点「暂不新建」保持现状。\nInteraction: Owner clicked "暂不新建"'
+    );
+    assert.deepEqual(cancelParsed, { action: 'cancel' });
+  } finally {
+    harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('!menu emits 4-button thread control card and routes switch, now, last, and stop through ACP server', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-menu-card-'));
+  const cfgPath = join(dir, 'routes.json');
+  await writeFile(
+    cfgPath,
+    JSON.stringify({
+      hcBin: 'mock-hc',
+      defaultMode: 'reply',
+      tagReplies: true,
+      allowedUserIds: ['user_owner'],
+      spawnPresets: {
+        agy: { label: 'Antigravity', cmd: ['agy', '--dangerously-skip-permissions'], taskPositional: true },
+        claude: { label: 'Claude Code', cmd: ['claude', '--dangerously-skip-permissions'], taskPositional: true },
+      },
+      routes: [
+        {
+          id: 'r1',
+          match: { roomId: 'room_project', threadRootId: 'thr_c1' },
+          target: 'chief1',
+          title: 'chief1 — Demo',
+          mode: 'reply',
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  const interrupted = [];
+  const sentPrompts = [];
+  let screenText = '> 旧问题\n  最近一次完整答复内容。';
+  const mockHc = {
+    async get() {
+      return { state: 'live', turn: 8, cwd: '/tmp/demo-repo', status: { state: 'done', app: 'antigravity', msg: '' } };
+    },
+    async read() {
+      return { text: screenText };
+    },
+    async interrupt(target) {
+      interrupted.push(target);
+    },
+    async send(target, text) {
+      sentPrompts.push({ target, text });
+      screenText += `\n> ${text}\n  已按插队指令完成处理。`;
+      return { turn: 9, started: true, status: 'done', wait: { ended: true, reason: 'status', status: 'done', turn: 9 } };
+    },
+  };
+
+  const publishedUi = [];
+  const harness = createJsonRpcHarness({
+    configPath: cfgPath,
+    hcClientFactory: () => mockHc,
+    feedbackFactory: () => ({
+      async markWorking(c) { return c; },
+      async markInterrupting(c) { return c; },
+      async markDone() {},
+      async clearWorking() {},
+      startActiveQueueWatcher() { return { stop() {} }; },
+    }),
+    richUiPublisher: async (payload) => {
+      publishedUi.push(payload);
+      return { htmlPublished: 0, cardsPublished: payload.cardSpecs.length, warnings: [] };
+    },
+  });
+
+  try {
+    await harness.sendReq({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+    const sess = await harness.sendReq({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir } });
+    const sid = sess.resp.result.sessionId;
+
+    // 1. `!menu` emits 4-button control card
+    const menuRes = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text: '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_c1\n- Trigger message: m_menu_1\n[User Request]\nAuthor: Owner (human, `user_owner`)\n!menu',
+        }],
+      },
+    });
+    assert.match(menuRes.notifications[0].params.update.content.text, /shortcut|快捷控制/i);
+    assert.equal(publishedUi.length, 1);
+    const compiledMenu = compileKylonCard(publishedUi[0].cardSpecs[0]);
+    assert.equal(compiledMenu.actions.length, 4);
+    assert.equal(compiledMenu.actions[1].input.presentation, 'inline');
+    assert.equal(compiledMenu.actions[3].confirm.confirmLabel, '确认停止');
+
+    // 2. Clicking "切换底层模型" opens the native `!switch` card!
+    const switchClick = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_c1\n- Trigger message: m_menu_2\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 当前线程会话快捷控制（chief1）。可选操作：切换底层模型、打断并插队新指令、拉取最新完整回复、停止当前轮次。\n' +
+            'Interaction: Owner clicked "切换底层模型"',
+        }],
+      },
+    });
+    assert.match(switchClick.notifications[0].params.update.content.text, /当前线程活跃会话/);
+    assert.equal(publishedUi.length, 2);
+    assert.ok(collectAllFieldIds(compileKylonCard(publishedUi[1].cardSpecs[0])).includes('switch_provider'));
+
+    // 3. Clicking "拉取最新完整回复" runs `!last`
+    const lastClick = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_c1\n- Trigger message: m_menu_3\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 当前线程会话快捷控制（chief1）。\n' +
+            'Interaction: Owner clicked "拉取最新完整回复"',
+        }],
+      },
+    });
+    assert.match(lastClick.notifications[0].params.update.content.text, /最近一次完整答复内容/);
+
+    // 4. Clicking "打断并插队新指令" forwards `!now <prompt>` cleanly to Chief
+    const nowClick = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_c1\n- Trigger message: m_menu_4\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 当前线程会话快捷控制（chief1）。\n' +
+            'Interaction: Owner clicked "打断并插队新指令"; menu_now_prompt="优先排查回归测试"',
+        }],
+      },
+    });
+    assert.equal(sentPrompts.length, 1);
+    assert.equal(sentPrompts[0].text, '优先排查回归测试');
+    assert.match(nowClick.notifications[0].params.update.content.text, /已按插队指令完成处理/);
+
+    // 5. Clicking "停止当前轮次" sends `hc interrupt`
+    const stopClick = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_c1\n- Trigger message: m_menu_5\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 当前线程会话快捷控制（chief1）。\n' +
+            'Interaction: Owner clicked "停止当前轮次"',
+        }],
+      },
+    });
+    assert.deepEqual(interrupted, ['chief1']);
+    assert.match(stopClick.notifications[0].params.update.content.text, /已向 `chief1` 发送中断信号/);
+
+    // Sanity check standalone parser
+    assert.deepEqual(
+      parseThreadMenuCardInteraction('UI card summary: 当前线程会话快捷控制\nInteraction: clicked "拉取最新完整回复"'),
+      { action: 'last' }
+    );
+  } finally {
+    harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('!handover bare command emits adaptive card (input for 1 route, select for 2+) and submission archives old thread', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-ho-card-'));
+  const cfgPath = join(dir, 'routes.json');
+  await writeFile(
+    cfgPath,
+    JSON.stringify({
+      hcBin: 'mock-hc',
+      defaultMode: 'reply',
+      allowedUserIds: ['user_owner'],
+      projects: [{ roomId: 'room_project', roomName: 'project-coding', repoPath: '/tmp/demo-repo' }],
+      routes: [
+        {
+          id: 'r1',
+          match: { roomId: 'room_project', roomName: 'project-coding', threadRootId: 'thr_c1' },
+          target: 'chief1',
+          title: 'chief1 — Demo',
+        },
+        {
+          id: 'r2',
+          match: { roomId: 'room_project', roomName: 'project-coding', threadRootId: 'thr_c2' },
+          target: 'chief2',
+          title: 'chief2 — Demo',
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  // Single-route adaptive fallback uses `input` (never a 1-option `select`)
+  const singleSpec = buildHandoverCardSpec({
+    activeRoutes: [{ target: 'chief1', title: 'chief1 — Demo' }],
+    liveTerminals: [{ name: 'chief4', agent: 'claude-code', status: 'idle' }],
+    roomName: 'project-coding',
+  });
+  assert.equal(singleSpec.blocks[1].fields[0].type, 'input');
+  assert.equal(singleSpec.blocks[1].fields[0].defaultValue, 'chief1');
+  assert.equal(singleSpec.blocks[1].fields[1].type, 'input');
+
+  const liveMap = {
+    chief1: { name: 'chief1', state: 'live', cwd: '/tmp/demo-repo', agent: 'antigravity', status: 'idle' },
+    chief2: { name: 'chief2', state: 'live', cwd: '/tmp/demo-repo', agent: 'claude-code', status: 'idle' },
+    chief4: { name: 'chief4', state: 'live', cwd: '/tmp/demo-repo', agent: 'codex', status: 'idle' },
+  };
+  const mockHc = {
+    async list() {
+      return Object.values(liveMap);
+    },
+    async get(target) {
+      if (!liveMap[target]) throw new Error('not found');
+      return { ...liveMap[target], status: { state: 'idle', app: liveMap[target].agent } };
+    },
+    async setLabels() {},
+  };
+
+  const threadNotes = [];
+  const mockThreads = {
+    async createSessionThread(opts) {
+      return { threadRootId: `thr_${opts.target}`, title: opts.title };
+    },
+    async postThreadNote(opts) {
+      threadNotes.push(opts);
+    },
+  };
+
+  const publishedUi = [];
+  const harness = createJsonRpcHarness({
+    configPath: cfgPath,
+    hcClientFactory: () => mockHc,
+    threadsClientFactory: () => mockThreads,
+    richUiPublisher: async (payload) => {
+      publishedUi.push(payload);
+      return { htmlPublished: 0, cardsPublished: payload.cardSpecs.length, warnings: [] };
+    },
+  });
+
+  try {
+    await harness.sendReq({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+    const sess = await harness.sendReq({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir } });
+    const sid = sess.resp.result.sessionId;
+
+    // 1. Bare `!handover` emits select-based handover card
+    const hoCardRes = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text: '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_ho_card_1\n[User Request]\nAuthor: Owner (human, `user_owner`)\n!handover',
+        }],
+      },
+    });
+    assert.match(hoCardRes.notifications[0].params.update.content.text, /请在下方卡片选择/);
+    assert.equal(publishedUi.length, 1);
+    const compiledHo = compileKylonCard(publishedUi[0].cardSpecs[0]);
+    assert.equal(compiledHo.blocks[1].fields[0].type, 'select');
+    assert.equal(compiledHo.blocks[1].fields[1].type, 'select');
+
+    // 2. Submitting handover card archives chief1 and opens chief4 thread
+    const hoSubmit = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_ho_card_2\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 将 project-coding 的旧会话交接给新会话。点「确认交接并归档旧线程」，点「暂不交接」保持现状。\n' +
+            'Interaction: Owner clicked "确认交接并归档旧线程"; handover_from="chief1", handover_to="chief4", handover_title="chief4 — 接棒冲刺"',
+        }],
+      },
+    });
+    assert.match(hoSubmit.notifications[0].params.update.content.text, /已完成交接：`chief1` → /);
+    assert.match(hoSubmit.notifications[0].params.update.content.text, /threads\/thr_chief4/);
+    assert.equal(threadNotes.length, 1);
+    assert.equal(threadNotes[0].threadRootId, 'thr_c1');
+
+    const cfgAfter = await loadConfig(cfgPath);
+    assert.equal(resolveRoute(cfgAfter, { roomId: 'room_project', threadRootId: 'thr_c1' }).handedOverTo.target, 'chief4');
+    assert.equal(resolveRoute(cfgAfter, { roomId: 'room_project', threadRootId: 'thr_chief4' }).target, 'chief4');
+
+    // Cancel handover
+    assert.deepEqual(
+      parseHandoverCardInteraction(
+        'UI card summary: 将旧会话交接。点「确认交接并归档旧线程」，点「暂不交接」。\nInteraction: Owner clicked "暂不交接"'
+      ),
+      { action: 'cancel' }
+    );
+  } finally {
+    harness.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
