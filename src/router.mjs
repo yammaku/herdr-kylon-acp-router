@@ -101,6 +101,118 @@ const PROVIDER_DISPLAY = {
   codex: { label: 'Codex', desc: '使用 OpenAI Codex' },
 };
 
+const DEFAULT_PROVIDER_CATALOG = {
+  agy: {
+    defaultModel: 'gemini-4-neon',
+    defaultModelLabel: 'Gemini 4 Neon',
+    defaultEffort: 'high',
+    models: [
+      {
+        value: 'gemini-4-neon',
+        label: 'Gemini 4 Neon（默认）',
+        description: '主力旗舰，均衡速度与深度',
+        effortVariants: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'high',
+      },
+      {
+        value: 'gemini-4-carbon',
+        label: 'Gemini 4 Carbon',
+        description: '轻量高速，适合常规排查与改代码',
+        effortVariants: ['low', 'medium', 'high'],
+        defaultEffort: 'high',
+      },
+      {
+        value: 'gemini-4-hydrogen',
+        label: 'Gemini 4 Hydrogen',
+        description: '深度推理与疑难架构排查',
+        effortVariants: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'high',
+      },
+      {
+        value: 'gemini-pro-orchestrator-neon',
+        label: 'Orchestrator (Neon)',
+        description: '多线编排专用模型',
+        effortVariants: [],
+      },
+    ],
+    efforts: [
+      { value: 'default', label: '保持默认强度（high）' },
+      { value: 'low', label: 'low（快速轻思考）' },
+      { value: 'medium', label: 'medium（均衡）' },
+      { value: 'high', label: 'high（深度思考）' },
+      { value: 'xhigh', label: 'xhigh（超高强度）' },
+    ],
+  },
+  claude: {
+    defaultModel: 'claude-opus-5-5',
+    defaultModelLabel: 'Claude Opus 5.5',
+    defaultEffort: 'high',
+    models: [
+      {
+        value: 'claude-opus-5-5',
+        label: 'Claude Opus 5.5（默认）',
+        description: '主力旗舰，日常开发与深度排障首选',
+      },
+      {
+        value: 'claude-fable-5-2',
+        label: 'Claude Fable 5.2',
+        description: '长程复杂架构与大型改造',
+      },
+      {
+        value: 'claude-sonnet-5-5',
+        label: 'Claude Sonnet 5.5',
+        description: '高速均衡，轻量任务省额度',
+      },
+    ],
+    efforts: [
+      { value: 'default', label: '保持默认强度（high）' },
+      { value: 'low', label: 'low（快速轻思考）' },
+      { value: 'medium', label: 'medium（均衡）' },
+      { value: 'high', label: 'high（深度思考）' },
+      { value: 'max', label: 'max（最大思考预算）' },
+    ],
+  },
+  codex: {
+    defaultModel: 'gpt-6.3-astra',
+    defaultModelLabel: 'GPT-6.3-Astra',
+    defaultEffort: 'high',
+    models: [
+      {
+        value: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra（默认）',
+        description: '最新主力编码模型',
+      },
+      {
+        value: 'gpt-6.2-sol',
+        label: 'GPT-6.2-Sol',
+        description: '高速响应，快速迭代',
+      },
+      {
+        value: 'gpt-6.2-astra',
+        label: 'GPT-6.2-Astra',
+        description: '前代稳定主力',
+      },
+      {
+        value: 'gpt-6.1-terra',
+        label: 'GPT-6.1-Terra',
+        description: '大任务稳定版',
+      },
+      {
+        value: 'gpt-6.1-sol',
+        label: 'GPT-6.1-Sol',
+        description: '轻量快速版',
+      },
+    ],
+    efforts: [
+      { value: 'default', label: '保持默认强度（high）' },
+      { value: 'low', label: 'low（快速轻思考）' },
+      { value: 'medium', label: 'medium（均衡）' },
+      { value: 'high', label: 'high（深度思考）' },
+      { value: 'xhigh', label: 'xhigh（超高强度）' },
+    ],
+  },
+};
+
 const EFFORT_OPTIONS = [
   { value: 'default', label: '保持模型默认强度' },
   { value: 'low', label: 'low（快速轻思考）' },
@@ -119,47 +231,179 @@ const PERM_OPTIONS = [
   { value: 'ask', label: 'ask（逐项弹窗确认）' },
 ];
 
-function buildNewChiefFormFields({ prefix = 'new_session', config = {}, project = null } = {}) {
-  const presets = config?.spawnPresets || {};
-  const presetKeys = Object.keys(presets).length > 0 ? Object.keys(presets) : ['agy', 'claude', 'codex'];
-  const defaultPreset = (project?.defaultPreset || 'agy').toLowerCase();
-  const orderedKeys = [
-    ...presetKeys.filter((k) => k === defaultPreset),
-    ...presetKeys.filter((k) => k !== defaultPreset),
-  ];
+function getProviderCatalog(providerKey, config = {}) {
+  const key = normalizeProviderAlias(providerKey) || String(providerKey || '').toLowerCase();
+  const base = DEFAULT_PROVIDER_CATALOG[key] || {
+    defaultModel: '',
+    defaultModelLabel: '',
+    defaultEffort: '',
+    models: [],
+    efforts: EFFORT_OPTIONS,
+  };
+  const preset = config?.spawnPresets?.[providerKey] || config?.spawnPresets?.[key] || {};
+  const models = Array.isArray(preset.models) && preset.models.length > 0 ? preset.models : base.models;
+  const defaultModel = preset.defaultModel || base.defaultModel || models[0]?.value || '';
+  const defaultEntry = models.find((m) => m.value === defaultModel) || models[0];
+  const defaultModelLabel =
+    preset.defaultModelLabel ||
+    base.defaultModelLabel ||
+    String(defaultEntry?.label || defaultModel).replace(/（默认）$/, '');
+  const efforts = Array.isArray(preset.efforts) && preset.efforts.length > 0 ? preset.efforts : base.efforts;
+  const defaultEffort = preset.defaultEffort || base.defaultEffort || '';
+  return {
+    providerKey: key,
+    defaultModel,
+    defaultModelLabel,
+    defaultEffort,
+    models,
+    efforts,
+  };
+}
 
-  const providerOptions = orderedKeys.map((key) => {
-    const meta = PROVIDER_DISPLAY[key] || {
-      label: presets[key]?.label || key,
-      desc: `使用 ${presets[key]?.label || key} 启动`,
-    };
-    const isDefault = key === defaultPreset;
-    return {
-      value: key,
-      label: meta.label,
-      description: isDefault ? `项目默认平台；${meta.desc}` : meta.desc,
-    };
-  });
+/**
+ * Automatically normalize arbitrary user-typed session names (uppercase, spaces,
+ * punctuation, or Chinese labels) into a valid `hc` slug (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+ * Returns `''` when no ASCII slug characters exist so callers can auto-number cleanly.
+ */
+export function normalizeSessionName(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const slug = text
+    .toLowerCase()
+    .replace(/[\s/\\.:—–+,]+/g, '-')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/[-_]{2,}/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/[-_]+$/, '')
+    .slice(0, 32);
+  return VALID_SESSION_NAME_RE.test(slug) ? slug : '';
+}
 
-  return [
-    {
-      type: 'input',
-      fieldId: `${prefix}_name`,
-      label: '会话名称（小写字母或数字开头，如 chief4、ui-fix）',
-      placeholder: '例如 chief4 或 ui-fix',
-      maxLength: 32,
-    },
-    {
+async function allocateAvailableSessionName({ baseSlug, hc, config, allowSuffixOnCollision = false }) {
+  const used = new Set();
+  for (const r of config?.routes || []) {
+    if (r?.target) used.add(String(r.target).toLowerCase());
+  }
+  if (typeof hc?.list === 'function') {
+    try {
+      const terms = await hc.list();
+      for (const t of terms || []) {
+        if (t?.name) used.add(String(t.name).toLowerCase());
+      }
+    } catch {
+      // fall back to individual `hc.get` checks below
+    }
+  }
+
+  const isTaken = async (candidate) => {
+    if (used.has(candidate.toLowerCase())) {
+      if (typeof hc?.get === 'function') {
+        try {
+          const info = await hc.get(candidate);
+          return info?.state === 'live';
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (typeof hc?.get === 'function') {
+      try {
+        const info = await hc.get(candidate);
+        return info?.state === 'live';
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  if (baseSlug) {
+    if (!(await isTaken(baseSlug))) return { name: baseSlug, collided: false };
+    if (!allowSuffixOnCollision) return { name: baseSlug, collided: true };
+    const stem = baseSlug.slice(0, 28).replace(/[-_]+$/, '');
+    for (let n = 2; n <= 99; n++) {
+      const candidate = `${stem}-${n}`;
+      if (!(await isTaken(candidate))) return { name: candidate, collided: false };
+    }
+    return { name: `${stem.slice(0, 24)}-${Date.now().toString(36).slice(-4)}`, collided: false };
+  }
+
+  // Auto-number `chief<N>` starting above the highest existing `chief<N>`
+  let maxChief = 0;
+  for (const name of used) {
+    const m = name.match(/^chief(\d+)$/);
+    if (m) maxChief = Math.max(maxChief, Number(m[1]));
+  }
+  for (let n = Math.max(1, maxChief + 1); n <= maxChief + 50; n++) {
+    const candidate = `chief${n}`;
+    if (!(await isTaken(candidate))) return { name: candidate, collided: false };
+  }
+  return { name: `chief-${Date.now().toString(36).slice(-4)}`, collided: false };
+}
+
+function resolveLaunchModelAndEffort({ toProvider, model = '', effort = '', config = {}, useDefaultModel = false }) {
+  const catalog = getProviderCatalog(toProvider, config);
+  const cleanEffort = effort && effort !== 'default' ? String(effort).trim().toLowerCase() : '';
+  let chosenModel = String(model || '').trim();
+  if (!chosenModel && useDefaultModel && catalog.defaultModel) {
+    chosenModel = catalog.defaultModel;
+  }
+
+  // Antigravity (`agy`) encodes effort directly in the model slug (e.g. `gemini-4-neon-xhigh`).
+  if (toProvider === 'agy' && chosenModel) {
+    const familyEntry = catalog.models.find(
+      (m) => m.value === chosenModel && Array.isArray(m.effortVariants) && m.effortVariants.length > 0
+    );
+    if (familyEntry) {
+      let eff = cleanEffort || familyEntry.defaultEffort || catalog.defaultEffort || 'high';
+      if (!familyEntry.effortVariants.includes(eff)) {
+        // Clamp unsupported effort (e.g. `max` on Neon -> `xhigh`, `xhigh`/`max` on Carbon -> `high`)
+        if (eff === 'max' && familyEntry.effortVariants.includes('xhigh')) eff = 'xhigh';
+        else if ((eff === 'max' || eff === 'xhigh') && familyEntry.effortVariants.includes('high')) eff = 'high';
+        else eff = familyEntry.defaultEffort || familyEntry.effortVariants[familyEntry.effortVariants.length - 1];
+      }
+      return { resolvedModel: `${familyEntry.value}-${eff}`, resolvedEffort: '' };
+    }
+    // If model already encodes its own effort suffix (e.g. `gemini-4-neon-xhigh`) or fixed orchestrator slug
+    if (/(?:-(?:low|medium|high|xhigh))$|^gemini-pro-orchestrator/.test(chosenModel)) {
+      return { resolvedModel: chosenModel, resolvedEffort: '' };
+    }
+  }
+
+  return { resolvedModel: chosenModel, resolvedEffort: cleanEffort };
+}
+
+function buildProviderNewModalFields({ prefix, providerKey, config = {} }) {
+  const catalog = getProviderCatalog(providerKey, config);
+  const fields = [];
+  if (catalog.models.length >= 2) {
+    fields.push({
       type: 'radio_group',
-      fieldId: `${prefix}_provider`,
-      label: '选择模型平台（不选则使用项目默认）',
-      options: providerOptions,
-    },
+      fieldId: `${prefix}_model`,
+      label: `选择模型（不选则默认 ${catalog.defaultModelLabel || catalog.defaultModel}）`,
+      options: catalog.models.map((m) => ({
+        value: m.value,
+        label: m.label,
+        ...(m.description ? { description: m.description } : {}),
+      })),
+    });
+  } else {
+    fields.push({
+      type: 'input',
+      fieldId: `${prefix}_model`,
+      label: '模型型号（可选，留空用默认）',
+      placeholder: catalog.defaultModel || '留空用默认',
+      maxLength: 100,
+    });
+  }
+
+  fields.push(
     {
       type: 'select',
       fieldId: `${prefix}_effort`,
-      label: '思考强度（可选，不选则保持模型默认）',
-      options: EFFORT_OPTIONS,
+      label: '思考强度（可选，不选则用默认）',
+      options: catalog.efforts,
     },
     {
       type: 'select',
@@ -169,10 +413,10 @@ function buildNewChiefFormFields({ prefix = 'new_session', config = {}, project 
     },
     {
       type: 'input',
-      fieldId: `${prefix}_model`,
-      label: '指定具体型号（可选，留空用默认）',
-      placeholder: '例如 gemini-4-neon-xhigh 或 claude-fable-5-2',
-      maxLength: 100,
+      fieldId: `${prefix}_name`,
+      label: '会话名称（可选，大小写/空格/中文自动整理，留空自动编号）',
+      placeholder: '例如 Performance Chief 或 性能优化',
+      maxLength: 64,
     },
     {
       type: 'textarea',
@@ -182,44 +426,59 @@ function buildNewChiefFormFields({ prefix = 'new_session', config = {}, project 
       maxLength: 4000,
       minRows: 2,
       maxRows: 6,
-    },
-  ];
+    }
+  );
+  return fields;
 }
 
-function buildNewChiefModalAction({ config = {}, project = null, style = 'secondary' } = {}) {
+function buildProviderNewModalActions({ actionPrefix = 'new_provider', fieldPrefix = 'new', config = {}, project = null } = {}) {
+  const presets = config?.spawnPresets || {};
+  const presetKeys = Object.keys(presets).length > 0 ? Object.keys(presets) : ['agy', 'claude', 'codex'];
+  const defaultPreset = (project?.defaultPreset || 'agy').toLowerCase();
+  const orderedKeys = [
+    ...presetKeys.filter((k) => k === defaultPreset),
+    ...presetKeys.filter((k) => k !== defaultPreset),
+  ].slice(0, 3);
   const roomLabel = project?.roomName || '本项目';
-  return {
-    actionId: 'lobby_open_new_modal',
-    label: '新建 Chief',
-    style,
-    input: {
-      presentation: 'modal',
-      title: `在 ${roomLabel} 新建 Chief 会话`,
-      description: '填写名称并选择模型平台、思考强度与权限模式；确认后会在本机仓库启动会话并自动创建专属 Thread。',
-      submitLabel: '确认并启动',
-      fields: buildNewChiefFormFields({ prefix: 'lobby_new', config, project }),
-    },
-  };
+
+  return orderedKeys.map((key, idx) => {
+    const meta = PROVIDER_DISPLAY[key] || {
+      label: presets[key]?.label || key,
+      desc: `使用 ${presets[key]?.label || key}`,
+    };
+    const catalog = getProviderCatalog(key, config);
+    const defaultLabel = catalog.defaultModelLabel || catalog.defaultModel || '默认模型';
+    const isPrimary = idx === 0;
+    return {
+      type: 'button',
+      actionId: `${actionPrefix}_${key}`,
+      label: meta.label,
+      style: isPrimary ? 'primary' : 'secondary',
+      ...(isPrimary ? { description: `默认 ${defaultLabel}，点开即选型号与参数` } : {}),
+      input: {
+        presentation: 'modal',
+        title: `在 ${roomLabel} 新建 ${meta.label}`,
+        description: `按顺序选择模型（默认 ${defaultLabel}）、思考强度、权限、可选名称与初始任务；大小写与空格会自动整理。`,
+        submitLabel: '确认新建并启动',
+        fields: buildProviderNewModalFields({ prefix: `${fieldPrefix}_${key}`, providerKey: key, config }),
+      },
+    };
+  });
 }
 
 export function buildNewSessionCardSpec({ project = null, config = {} } = {}) {
   const roomLabel = project?.roomName || '本项目';
-  const defaultPreset = project?.defaultPreset || 'agy';
-  const lead = `在 ${roomLabel} 新建本机 Chief 会话并自动开专属 Thread（默认平台：${defaultPreset}；提交前不会改动任何本机会话）`;
-  const blocks = [
-    { type: 'markdown', content: lead },
-    {
-      type: 'field_group',
-      fields: buildNewChiefFormFields({ prefix: 'new_session', config, project }),
-    },
-  ];
-  const actions = [
-    { type: 'button', actionId: 'new_session_confirm', label: '确认新建并启动', style: 'primary' },
-    { type: 'button', actionId: 'new_session_cancel', label: '暂不新建', style: 'secondary' },
-  ];
+  const actions = buildProviderNewModalActions({
+    actionPrefix: 'new_provider',
+    fieldPrefix: 'new',
+    config,
+    project,
+  });
+  const lead = `在 ${roomLabel} 新建本机 Chief 会话：先选择模型平台，点开即按顺序选模型、思考强度、权限、名称与初始任务（随时可操作，未提交前不会改动任何本机会话）。`;
+  const blocks = [{ type: 'markdown', content: lead }];
   const fallbackText =
-    `在 ${roomLabel} 新建本机 Chief 会话（填写名称、选择 Antigravity / Claude Code / Codex、思考强度、权限模式与可选初始任务）。` +
-    '点「确认新建并启动」立刻拉起并开专属线程，点「暂不新建」保持现状。';
+    `在 ${roomLabel} 新建本机 Chief 会话：先选平台（${actions.map((a) => a.label).join(' / ')}），` +
+    '点开后按顺序选择该平台的专属模型、思考强度、权限模式、可选名称与初始任务。';
   return { blocks, actions, fallbackText };
 }
 
@@ -228,11 +487,16 @@ function buildAttachSessionCard(unboundLive, roomName, { config = {}, project = 
 
   if (!Array.isArray(unboundLive) || unboundLive.length === 0) {
     if (!canSpawn) return null;
-    const newBtn = buildNewChiefModalAction({ config, project, style: 'primary' });
+    const providerActions = buildProviderNewModalActions({
+      actionPrefix: 'lobby_provider',
+      fieldPrefix: 'lobby',
+      config,
+      project,
+    });
     return {
-      question: `项目大厅快捷入口（${roomName || '本房间'}）：随时可点击下方按钮新建本机 Chief 并自动开专属 Thread，未提交前不会改动任何本机会话。`,
-      actions: [newBtn],
-      fallbackText: `项目大厅快捷入口（${roomName || '本房间'}）：点「新建 Chief」通过表单启动新会话并开专属线程。`,
+      question: `项目大厅快捷入口（${roomName || '本房间'}）：随时可点选下方平台新建本机 Chief 并自动开专属 Thread，未提交前不会改动任何本机会话。`,
+      actions: providerActions,
+      fallbackText: `项目大厅快捷入口（${roomName || '本房间'}）：点选平台（${providerActions.map((a) => a.label).join(' / ')}）直接新建 Chief 并自动开专属线程。`,
     };
   }
 
@@ -249,7 +513,7 @@ function buildAttachSessionCard(unboundLive, roomName, { config = {}, project = 
       },
     ];
     if (canSpawn) {
-      actions.push(buildNewChiefModalAction({ config, project, style: 'secondary' }));
+      actions.push({ actionId: 'lobby_open_new_picker', label: '新建 Chief', style: 'secondary' });
     }
     actions.push({ actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' });
     return {
@@ -262,7 +526,7 @@ function buildAttachSessionCard(unboundLive, roomName, { config = {}, project = 
     { actionId: 'open_session_confirm', label: '挂载并开新 Thread', style: 'primary' },
   ];
   if (canSpawn) {
-    actions.push(buildNewChiefModalAction({ config, project, style: 'secondary' }));
+    actions.push({ actionId: 'lobby_open_new_picker', label: '新建 Chief', style: 'secondary' });
   }
   actions.push({ actionId: 'open_session_cancel', label: '暂不挂载', style: 'secondary' });
 
@@ -371,8 +635,12 @@ export async function handleLobbyCardInteraction(userText, { config, project, hc
   if (!interactionMatch) return null;
   const interactionText = interactionMatch[0];
 
-  // Defer Lobby "新建 Chief" modal submissions to `handleNewSessionCardInteraction`
-  if (/lobby_open_new_modal|lobby_new_name\s*=|clicked\s+"?[^"\n]*新建\s*Chief/i.test(interactionText)) {
+  // Defer Lobby "新建 Chief" / provider modal submissions to `handleNewSessionCardInteraction`
+  if (
+    /lobby_open_new_(?:modal|picker)|lobby_provider_|lobby_(?:new|agy|claude|codex)_(?:name|provider|model|effort|perm|task)\s*=|clicked\s+"?[^"\n]*(?:新建\s*Chief|Antigravity|Claude\s*Code|Codex)/i.test(
+      interactionText
+    )
+  ) {
     return null;
   }
 
@@ -1114,6 +1382,8 @@ export function buildProviderLaunchArgv({
   permission = '',
   initialTask = '',
   forSwitch = false,
+  config = {},
+  useDefaultModel = false,
 }) {
   let argv = [...(preset?.cmd || [])];
 
@@ -1163,16 +1433,24 @@ export function buildProviderLaunchArgv({
     }
   }
 
-  if (model) {
+  const { resolvedModel, resolvedEffort } = resolveLaunchModelAndEffort({
+    toProvider,
+    model,
+    effort,
+    config,
+    useDefaultModel,
+  });
+
+  if (resolvedModel) {
     argv = stripFlagWithValue(argv, ['--model', '-m']);
-    argv.push('--model', model);
+    argv.push('--model', resolvedModel);
   }
-  if (effort) {
+  if (resolvedEffort) {
     if (toProvider === 'claude' || toProvider === 'agy') {
       argv = stripFlagWithValue(argv, ['--effort']);
-      argv.push('--effort', effort);
+      argv.push('--effort', resolvedEffort);
     } else if (toProvider === 'codex') {
-      argv.push('-c', `model_reasoning_effort="${effort}"`);
+      argv.push('-c', `model_reasoning_effort="${resolvedEffort}"`);
     }
   }
 
@@ -1184,7 +1462,7 @@ export function buildProviderLaunchArgv({
     }
   }
 
-  return { argv, sessionUuid };
+  return { argv, sessionUuid, resolvedModel, resolvedEffort };
 }
 
 export function buildSpawnArgvForSwitch({
@@ -1194,6 +1472,8 @@ export function buildSpawnArgvForSwitch({
   model = '',
   effort = '',
   permission = '',
+  config = {},
+  useDefaultModel = false,
 }) {
   return buildProviderLaunchArgv({
     preset,
@@ -1203,6 +1483,8 @@ export function buildSpawnArgvForSwitch({
     effort,
     permission,
     forSwitch: true,
+    config,
+    useDefaultModel,
   });
 }
 
@@ -1218,14 +1500,8 @@ async function spawnNewSession({
   hc,
   parsed,
   threadsClient,
+  fromCard = false,
 }) {
-  const cleanName = String(sessionName || '').trim();
-  if (!cleanName) {
-    return '未填写会话名称，请填写后再确认新建（例如 `chief4`、`ui-fix`）。';
-  }
-  if (!VALID_SESSION_NAME_RE.test(cleanName)) {
-    return '会话名需以小写字母或数字开头，长度 1–32，仅含 `a-z`、`0-9`、`-`、`_`（例如 `chief4`、`ui-fix`）。';
-  }
   if (!parsed?.roomId) {
     return '未识别到当前房间 ID，无法新建会话线程。';
   }
@@ -1246,13 +1522,15 @@ async function spawnNewSession({
     return `不支持的权限模式 \`${cleanPermRaw}\`，可选：\`bypass\`（免确认）、\`auto\`、\`edits\`（自动改文件）、\`plan\`（只读规划）、\`ask\`（逐项确认）。`;
   }
 
-  let existingInfo = null;
-  try {
-    existingInfo = await hc.get(cleanName);
-  } catch {
-    existingInfo = null;
-  }
-  if (existingInfo?.state === 'live') {
+  const rawDisplayName = String(sessionName || '').trim();
+  const normalizedSlug = normalizeSessionName(rawDisplayName);
+  const { name: cleanName, collided } = await allocateAvailableSessionName({
+    baseSlug: normalizedSlug,
+    hc,
+    config,
+    allowSuffixOnCollision: fromCard || !normalizedSlug,
+  });
+  if (collided) {
     return `本机已存在运行中的同名会话 \`${cleanName}\`；如需直接挂载它请发 \`!open ${cleanName}\`。`;
   }
 
@@ -1265,7 +1543,7 @@ async function spawnNewSession({
   }
 
   const providerSlug = normalizeProviderAlias(resolvedKey) || resolvedKey;
-  const { argv } = buildProviderLaunchArgv({
+  const { argv, resolvedModel, resolvedEffort } = buildProviderLaunchArgv({
     preset,
     toProvider: providerSlug,
     toTarget: cleanName,
@@ -1274,6 +1552,8 @@ async function spawnNewSession({
     permission: normalizedPerm,
     initialTask: String(initialTask || '').trim(),
     forSwitch: false,
+    config,
+    useDefaultModel: fromCard,
   });
 
   await hc.run({
@@ -1289,8 +1569,8 @@ async function spawnNewSession({
   });
 
   const extraTags = [
-    String(model || '').trim(),
-    cleanEffort ? `effort=${cleanEffort}` : '',
+    resolvedModel || '',
+    resolvedEffort ? `effort=${resolvedEffort}` : '',
     normalizedPerm ? `perm=${normalizedPerm}` : '',
   ].filter(Boolean);
   const presetDesc = extraTags.length > 0
@@ -1301,7 +1581,15 @@ async function spawnNewSession({
     return `已在本机拉起新会话 \`${cleanName}\`（${presetDesc}），但当前环境未启用自动建线程，请手动 \`!bind ${cleanName}\`。`;
   }
 
-  const displayTitle = `${cleanName} — ${project.roomName || resolvedKey}`;
+  const roomSuffix = project.roomName || resolvedKey;
+  let displayTitle;
+  if (!rawDisplayName || rawDisplayName.toLowerCase() === cleanName.toLowerCase()) {
+    displayTitle = `${rawDisplayName || cleanName} — ${roomSuffix}`;
+  } else if (normalizedSlug === cleanName) {
+    displayTitle = `${rawDisplayName} — ${roomSuffix}`;
+  } else {
+    displayTitle = `${rawDisplayName} (${cleanName}) — ${roomSuffix}`;
+  }
   const created = await threadsClient.createSessionThread({
     workspaceId: parsed.workspaceId,
     roomId: parsed.roomId,
@@ -1566,27 +1854,78 @@ export function buildThreadMenuCardSpec({ route = {}, info = null } = {}) {
   return { blocks, actions, fallbackText };
 }
 
+function detectProviderFromButtonClick(interactionText, prefixGroup) {
+  // Check explicit actionId (`new_provider_agy`, `lobby_provider_claude`, `switch_provider_codex`, etc.)
+  const actionMatch = interactionText.match(new RegExp(`(?:${prefixGroup})_provider_([a-z0-9_-]+)`, 'i'));
+  if (actionMatch?.[1]) return actionMatch[1].toLowerCase();
+
+  // Check modal field prefix (`new_agy_model=`, `lobby_claude_effort=`, `switch_codex_perm=`)
+  const fieldMatch = interactionText.match(
+    new RegExp(`\\b(?:${prefixGroup})_(agy|claude|codex)_(?:model|effort|perm|name|task|mode)\\s*=`, 'i')
+  );
+  if (fieldMatch?.[1]) return fieldMatch[1].toLowerCase();
+
+  // Fallback to button display label (`clicked "Antigravity (Gemini)"` / `"Claude Code"` / `"Codex"`)
+  const clickedMatch = interactionText.match(/clicked\s+"([^"]+)"/i);
+  if (clickedMatch?.[1]) {
+    const lbl = clickedMatch[1].toLowerCase();
+    if (/antigravity|gemini|\bagy\b/.test(lbl)) return 'agy';
+    if (/claude/.test(lbl)) return 'claude';
+    if (/codex/.test(lbl)) return 'codex';
+  }
+  return '';
+}
+
 export function parseNewSessionCardInteraction(userText) {
   const raw = String(userText || '');
   const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
   if (!interactionMatch) return null;
   const interactionText = interactionMatch[0];
 
-  const isInlineNewCard =
-    /新建本机\s*Chief\s*会话|new_session_(?:name|provider|effort|perm|model|task|confirm|cancel)|确认新建并启动|暂不新建/.test(
+  // Never intercept `!switch` cards
+  if (/切换当前线程的底层模型|switch_provider_|switch_(?:agy|claude|codex)_/.test(raw)) {
+    return null;
+  }
+
+  // Lobby unbound-session card "新建 Chief" button -> opens the 3-provider `!new` modal picker card
+  if (/lobby_open_new_picker/i.test(interactionText) || (
+    /项目大厅|尚未挂载|选择要挂载/.test(raw) &&
+    /clicked\s+"?[^"\n]*新建\s*Chief/i.test(interactionText) &&
+    !/lobby_new_/.test(interactionText)
+  )) {
+    return { action: 'open_picker' };
+  }
+
+  const isNewOrLobbyCard =
+    /新建本机\s*Chief\s*会话|项目大厅快捷入口|new_provider_|lobby_provider_|new_(?:agy|claude|codex|session)_|lobby_(?:agy|claude|codex|new)_|确认新建并启动|暂不新建/.test(
       raw
     );
-  const isLobbyNewModal =
-    /lobby_open_new_modal|lobby_new_(?:name|provider|effort|perm|model|task)|clicked\s+"?[^"\n]*新建\s*Chief/i.test(
-      interactionText
-    );
-  if (!isInlineNewCard && !isLobbyNewModal) return null;
+  if (!isNewOrLobbyCard) return null;
 
   if (/clicked\s+"?[^"\n]*暂不新建|new_session_cancel/i.test(interactionText)) {
     return { action: 'cancel' };
   }
 
-  if (isLobbyNewModal) {
+  // New per-provider modal flow (`new_provider_<p>` or `lobby_provider_<p>`)
+  const provider = detectProviderFromButtonClick(interactionText, 'new|lobby');
+  if (provider) {
+    const fieldScope = new RegExp(`\\blobby_${provider}_`, 'i').test(interactionText) || /lobby_provider_|项目大厅快捷入口/.test(raw)
+      ? `lobby_${provider}`
+      : `new_${provider}`;
+    return {
+      action: 'confirm',
+      source: fieldScope.startsWith('lobby_') ? 'lobby_provider_modal' : 'new_provider_modal',
+      provider,
+      model: extractInteractionField(interactionText, `${fieldScope}_model`),
+      effort: extractInteractionField(interactionText, `${fieldScope}_effort`),
+      permission: extractInteractionField(interactionText, `${fieldScope}_perm`),
+      sessionName: extractInteractionField(interactionText, `${fieldScope}_name`),
+      initialTask: extractInteractionField(interactionText, `${fieldScope}_task`),
+    };
+  }
+
+  // Legacy Lobby single modal (`lobby_new_*`)
+  if (/lobby_open_new_modal|lobby_new_(?:name|provider|effort|perm|model|task)/i.test(interactionText)) {
     return {
       action: 'confirm',
       source: 'lobby_modal',
@@ -1599,6 +1938,7 @@ export function parseNewSessionCardInteraction(userText) {
     };
   }
 
+  // Legacy inline `!new` card (`new_session_*`)
   if (/clicked\s+"?[^"\n]*确认新建并启动|new_session_confirm/i.test(interactionText)) {
     return {
       action: 'confirm',
@@ -1624,6 +1964,12 @@ export async function handleNewSessionCardInteraction(
   if (sub.action === 'cancel') {
     return '已取消新建会话，保持现状。';
   }
+  if (sub.action === 'open_picker') {
+    return {
+      text: '请先在下方卡片选择模型平台，点开即可按顺序配置模型、思考强度、权限、名称与初始任务。',
+      cardSpec: buildNewSessionCardSpec({ project, config }),
+    };
+  }
   return spawnNewSession({
     sessionName: sub.sessionName,
     presetKey: sub.provider || project?.defaultPreset || 'agy',
@@ -1636,6 +1982,7 @@ export async function handleNewSessionCardInteraction(
     hc,
     parsed,
     threadsClient,
+    fromCard: true,
   });
 }
 
@@ -1752,6 +2099,7 @@ async function handleSwitchCommand({
   parsed,
   watchStore = defaultWatchStore,
   handoffOptions = {},
+  fromCard = false,
 }) {
   const opts = parseSwitchArgs(args);
   const oldTarget = route.target;
@@ -1865,6 +2213,8 @@ async function handleSwitchCommand({
   let reusedParked = false;
   let deltaFallbackNotice = '';
   let spawnedSessionUuid = null;
+  let spawnedModel = '';
+  let spawnedEffort = '';
   let bootedInfo = null;
 
   const hasExplicitLaunchOverrides = Boolean(opts.model || opts.effort || normalizedPerm);
@@ -1947,15 +2297,19 @@ async function handleSwitchCommand({
         execGit: handoffOptions.execGit,
       });
 
-      const { argv, sessionUuid } = buildSpawnArgvForSwitch({
+      const { argv, sessionUuid, resolvedModel, resolvedEffort } = buildSpawnArgvForSwitch({
         preset,
         toProvider,
         toTarget,
         model: opts.model,
         effort: opts.effort,
         permission: normalizedPerm,
+        config,
+        useDefaultModel: fromCard,
       });
       spawnedSessionUuid = sessionUuid;
+      spawnedModel = resolvedModel || '';
+      spawnedEffort = resolvedEffort || '';
 
       await hc.run({
         name: toTarget,
@@ -2072,8 +2426,8 @@ async function handleSwitchCommand({
     : `新会话全量交接${deltaFallbackNotice}`;
 
   const extraTags = [
-    opts.model || '',
-    opts.effort ? `effort=${opts.effort}` : '',
+    spawnedModel || opts.model || '',
+    spawnedEffort || (!spawnedModel && opts.effort) ? `effort=${spawnedEffort || opts.effort}` : '',
     normalizedPerm ? `perm=${normalizedPerm}` : '',
   ].filter(Boolean);
   const targetMeta = extraTags.length > 0 ? `${toProvider} / ${extraTags.join(', ')}` : toProvider;
@@ -2105,9 +2459,68 @@ async function handleSwitchCommand({
   return summaryLines.join('\n');
 }
 
+function buildProviderSwitchModalFields({ providerKey, oldTarget, oldProvider, parked, config = {} }) {
+  const catalog = getProviderCatalog(providerKey, config);
+  const fields = [];
+  if (catalog.models.length >= 2) {
+    fields.push({
+      type: 'radio_group',
+      fieldId: `switch_${providerKey}_model`,
+      label: `选择模型（不选则默认 ${catalog.defaultModelLabel || catalog.defaultModel}）`,
+      options: catalog.models.map((m) => ({
+        value: m.value,
+        label: m.label,
+        ...(m.description ? { description: m.description } : {}),
+      })),
+    });
+  } else {
+    fields.push({
+      type: 'input',
+      fieldId: `switch_${providerKey}_model`,
+      label: '模型型号（可选，留空用默认）',
+      placeholder: catalog.defaultModel || '留空用默认',
+      maxLength: 100,
+    });
+  }
+
+  const reuseDesc =
+    parked?.target && parked.target !== oldTarget
+      ? `优先增量切回停泊会话 ${parked.target}`
+      : '优先增量切回停泊会话（首次自动新开）';
+
+  fields.push(
+    {
+      type: 'select',
+      fieldId: `switch_${providerKey}_effort`,
+      label: '思考强度（可选，不选则用默认）',
+      options: catalog.efforts,
+    },
+    {
+      type: 'select',
+      fieldId: `switch_${providerKey}_perm`,
+      label: '权限模式（可选，不选则保持预设默认）',
+      options: PERM_OPTIONS,
+    },
+    {
+      type: 'select',
+      fieldId: `switch_${providerKey}_mode`,
+      label:
+        providerKey === oldProvider
+          ? '会话方式（当前已在用该平台，同家重开建议选新开空白）'
+          : '会话方式（可选，不选则优先增量切回）',
+      options: [
+        { value: 'reuse', label: reuseDesc },
+        { value: 'fresh', label: '强制新开空白会话（灌入最新交接）' },
+      ],
+    }
+  );
+  return fields;
+}
+
 /**
- * Build a mobile-friendly native Kylon UI card for selecting target provider,
- * reasoning effort, permission mode, reuse vs fresh session, and optional exact model.
+ * Build a mobile-friendly native Kylon UI card for switching the current thread's
+ * model: pick provider first -> instant provider-specific modal with curated models,
+ * reasoning effort, permission mode, and reuse vs fresh session.
  */
 export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route = {}, config = {} } = {}) {
   const presets = config?.spawnPresets || {};
@@ -2118,82 +2531,54 @@ export function buildSwitchCardSpec({ oldTarget, oldProvider = 'unknown', route 
   const orderedKeys = [
     ...presetKeys.filter((k) => k !== oldProvider),
     ...presetKeys.filter((k) => k === oldProvider),
-  ];
+  ].slice(0, 3);
 
-  const providerOptions = orderedKeys.map((key) => {
+  const actions = orderedKeys.map((key, idx) => {
     const meta = PROVIDER_DISPLAY[key] || {
       label: presets[key]?.label || key,
       desc: `切换到 ${presets[key]?.label || key}`,
     };
+    const catalog = getProviderCatalog(key, config);
+    const defaultLabel = catalog.defaultModelLabel || catalog.defaultModel || '默认模型';
     const parked = parkedMap[key];
-    let description = meta.desc.replace(/^使用 /, '切换到 ');
+    const isPrimary = idx === 0;
+    let shortDesc = `默认 ${defaultLabel}，自动携带原生上下文`;
     if (key === oldProvider) {
-      description = `当前正在使用（${oldTarget}）；配合「新开空白会话」或修改强度/权限可同家重开`;
+      shortDesc = `当前平台；可重开或更换型号/强度/权限`;
     } else if (parked?.target && parked.target !== oldTarget) {
-      description = `已有停泊会话 ${parked.target}，默认增量切回保留原有记忆`;
+      shortDesc = `已有停泊会话 ${parked.target}，默认增量切回`;
     }
     return {
-      value: key,
+      type: 'button',
+      actionId: `switch_provider_${key}`,
       label: meta.label,
-      description,
+      style: isPrimary ? 'primary' : 'secondary',
+      ...(isPrimary ? { description: shortDesc } : {}),
+      input: {
+        presentation: 'modal',
+        title: `切换到 ${meta.label}`,
+        description: `当前会话：${oldTarget}（${oldProvider}）。按顺序选模型（默认 ${defaultLabel}）、思考强度、权限与会话方式。`,
+        submitLabel: '确认切换模型',
+        fields: buildProviderSwitchModalFields({
+          providerKey: key,
+          oldTarget,
+          oldProvider,
+          parked,
+          config,
+        }),
+      },
     };
   });
 
-  const lead = `切换当前线程的底层模型（当前：${oldTarget} / ${oldProvider}；随时可提交，未提交前保持当前会话不变）`;
+  actions.push({ type: 'button', actionId: 'switch_preview', label: '仅预演交接质量', style: 'secondary' });
 
-  const blocks = [
-    { type: 'markdown', content: lead },
-    {
-      type: 'field_group',
-      fields: [
-        {
-          type: 'radio_group',
-          fieldId: 'switch_provider',
-          label: '目标模型（也可在 Other 填已有在线会话名）',
-          options: providerOptions,
-        },
-        {
-          type: 'select',
-          fieldId: 'switch_effort',
-          label: '思考强度（可选，不选则保持默认）',
-          options: EFFORT_OPTIONS,
-        },
-        {
-          type: 'select',
-          fieldId: 'switch_perm',
-          label: '权限模式（可选，不选则保持预设默认）',
-          options: PERM_OPTIONS,
-        },
-        {
-          type: 'select',
-          fieldId: 'switch_mode',
-          label: '会话方式（可选，不选则优先增量切回）',
-          options: [
-            { value: 'reuse', label: '优先增量切回停泊会话（首次自动新开）' },
-            { value: 'fresh', label: '强制新开空白会话（灌入最新交接）' },
-          ],
-        },
-        {
-          type: 'input',
-          fieldId: 'switch_model',
-          label: '指定具体型号（可选，留空用默认）',
-          placeholder: '例如 gemini-4-neon-xhigh 或 claude-fable-5-2',
-          maxLength: 100,
-        },
-      ],
-    },
-  ];
-
-  const actions = [
-    { type: 'button', actionId: 'switch_confirm', label: '确认切换模型', style: 'primary' },
-    { type: 'button', actionId: 'switch_preview', label: '仅预演交接质量', style: 'secondary' },
-    { type: 'button', actionId: 'switch_cancel', label: '暂不切换', style: 'secondary' },
-  ];
+  const lead = `切换当前线程的底层模型（当前：${oldTarget} / ${oldProvider}）：先选目标平台，点开即选该平台专属模型与参数（随时可操作，未提交前保持当前会话不变）。`;
+  const blocks = [{ type: 'markdown', content: lead }];
 
   const fallbackText =
     `切换当前线程的底层模型（当前：${oldTarget} / ${oldProvider}）。` +
-    `可选目标：${providerOptions.map((o) => o.label).join(' / ')}；可选思考强度、权限模式、会话复用方式及具体型号。` +
-    '点「确认切换模型」原地切换，点「仅预演交接质量」只预览不切换，点「暂不切换」保持现状。';
+    `先选平台：${orderedKeys.map((k) => PROVIDER_DISPLAY[k]?.label || presets[k]?.label || k).join(' / ')}，` +
+    '点开后按顺序选该平台模型、思考强度、权限模式与复用方式；或点「仅预演交接质量」只预览不切换。';
 
   return { blocks, actions, fallbackText };
 }
@@ -2219,7 +2604,8 @@ function extractInteractionField(raw, fieldId) {
 }
 
 /**
- * Parse a Kylon UI card submission from the `!switch` selection card.
+ * Parse a Kylon UI card submission from the `!switch` selection card
+ * (supports both per-provider modal cards and legacy single-form switch cards).
  */
 export function parseSwitchCardInteraction(userText) {
   const raw = String(userText || '');
@@ -2227,7 +2613,7 @@ export function parseSwitchCardInteraction(userText) {
   if (!interactionMatch) return null;
   const interactionText = interactionMatch[0];
   const isSwitchCard =
-    /切换当前线程的底层模型|switch_(?:provider|effort|perm|mode|model|confirm|preview|cancel)|确认切换模型|仅预演交接质量/.test(
+    /切换当前线程的底层模型|switch_(?:provider|effort|perm|mode|model|confirm|preview|cancel|agy|claude|codex)|确认切换模型|仅预演交接质量/.test(
       raw
     );
   if (!isSwitchCard) return null;
@@ -2239,6 +2625,22 @@ export function parseSwitchCardInteraction(userText) {
   if (/clicked\s+"?[^"\n]*仅预演交接质量|switch_preview/i.test(interactionText)) {
     return { action: 'preview' };
   }
+
+  // New per-provider modal flow (`switch_provider_<p>` + `switch_<p>_*`)
+  const modalProvider = detectProviderFromButtonClick(interactionText, 'switch');
+  if (modalProvider && !/switch_provider\s*=/.test(interactionText)) {
+    const scope = `switch_${modalProvider}`;
+    return {
+      action: 'confirm',
+      provider: modalProvider,
+      model: extractInteractionField(interactionText, `${scope}_model`),
+      effort: extractInteractionField(interactionText, `${scope}_effort`),
+      permission: extractInteractionField(interactionText, `${scope}_perm`),
+      mode: extractInteractionField(interactionText, `${scope}_mode`),
+    };
+  }
+
+  // Legacy single-form switch card (`switch_confirm` + `switch_provider=...`)
   if (/clicked\s+"?[^"\n]*确认切换模型|switch_confirm/i.test(interactionText)) {
     return {
       action: 'confirm',
@@ -2299,6 +2701,7 @@ export async function handleSwitchCardInteraction(
     parsed,
     watchStore,
     handoffOptions,
+    fromCard: true,
   });
 }
 

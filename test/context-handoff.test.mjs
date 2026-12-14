@@ -751,13 +751,18 @@ test('!switch bare command emits native multi-field card and handleSwitchCardInt
     assert.ok(bareRes.cardSpec);
     const compiled = compileKylonCard(bareRes.cardSpec);
     assert.equal(compiled.blocks[0].type, 'markdown');
-    assert.equal(compiled.blocks[1].type, 'field_group');
-    assert.equal(compiled.blocks[1].fields.length, 5);
+    assert.equal(compiled.blocks.length, 1);
+    assert.equal(compiled.actions.length, 4); // 3 provider modal buttons + preview
     // Alternate provider (claude) should be ordered before current provider (agy)
-    assert.equal(compiled.blocks[1].fields[0].options[0].value, 'claude');
-    assert.equal(compiled.actions.length, 3);
+    assert.equal(compiled.actions[0].actionId, 'switch_provider_claude');
+    assert.equal(compiled.actions[0].input.presentation, 'modal');
+    assert.deepEqual(
+      compiled.actions[0].input.fields.map((f) => f.fieldId),
+      ['switch_claude_model', 'switch_claude_effort', 'switch_claude_perm', 'switch_claude_mode']
+    );
+    assert.equal(compiled.actions[3].actionId, 'switch_preview');
 
-    // 2. Cancel click keeps current session untouched
+    // 2. Cancel click (legacy compatibility) keeps current session untouched
     const cancelRes = await handleSwitchCardInteraction(
       `UI card summary: ${compiled.fallbackText}\nInteraction: Owner clicked "暂不切换"`,
       { route, config, hc: fakeHc, parsed }
@@ -778,10 +783,10 @@ test('!switch bare command emits native multi-field card and handleSwitchCardInt
     assert.match(previewRes, /交接预演完成/);
     assert.equal(spawned.length, 0);
 
-    // 4. Confirm click parses provider, effort, perm, fresh, and model and spawns with exact CLI flags!
+    // 4. Per-provider modal confirm click parses model, effort, perm, mode and spawns with exact CLI flags!
     const confirmInteraction =
       `UI card summary: ${compiled.fallbackText}\n` +
-      'Interaction: Owner clicked "确认切换模型"; switch_provider="claude", switch_effort="high", switch_perm="plan", switch_mode="fresh", switch_model="claude-fable-5-2"';
+      'Interaction: Owner clicked "Claude Code"; switch_claude_model="claude-fable-5-2", switch_claude_effort="high", switch_claude_perm="plan", switch_claude_mode="fresh"';
     const parsedSub = parseSwitchCardInteraction(confirmInteraction);
     assert.equal(parsedSub.action, 'confirm');
     assert.equal(parsedSub.provider, 'claude');
@@ -789,6 +794,13 @@ test('!switch bare command emits native multi-field card and handleSwitchCardInt
     assert.equal(parsedSub.permission, 'plan');
     assert.equal(parsedSub.mode, 'fresh');
     assert.equal(parsedSub.model, 'claude-fable-5-2');
+
+    // Legacy single-form switch card interaction remains backwards-compatible
+    const legacyParsed = parseSwitchCardInteraction(
+      `UI card summary: ${compiled.fallbackText}\n` +
+        'Interaction: Owner clicked "确认切换模型"; switch_provider="claude", switch_effort="high", switch_perm="plan", switch_mode="fresh", switch_model="claude-fable-5-2"'
+    );
+    assert.deepEqual(legacyParsed, parsedSub);
 
     const confirmRes = await handleSwitchCardInteraction(confirmInteraction, {
       route,

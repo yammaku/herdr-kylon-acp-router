@@ -332,7 +332,7 @@ export function createAcpServer({
             })
           : null;
 
-        // Handle `!new` form card & Project Lobby "新建 Chief" modal submissions before lobby/shortcuts
+        // Handle `!new` form card & Project Lobby provider-modal submissions before lobby/shortcuts
         const newSessionCardReply = await handleNewSessionCardInteraction(cleanUserText, {
           config,
           project,
@@ -341,7 +341,21 @@ export function createAcpServer({
           threadsClient,
         });
         if (newSessionCardReply !== null) {
-          emitAgentMessage(sessionId, newSessionCardReply);
+          if (typeof newSessionCardReply === 'object' && newSessionCardReply.cardSpec) {
+            const { warnings } = await richUiPublisher({
+              htmlItems: [],
+              cardSpecs: [newSessionCardReply.cardSpec],
+              cardFilePaths: [],
+              ctx: parsed,
+              kylonBin: config.kylonBin,
+              logger,
+            });
+            const msgText = [newSessionCardReply.text, ...warnings].filter(Boolean).join('\n\n');
+            emitAgentMessage(sessionId, msgText);
+            sendResult(id, { stopReason: 'end_turn' });
+            return;
+          }
+          emitAgentMessage(sessionId, typeof newSessionCardReply === 'string' ? newSessionCardReply : newSessionCardReply.text);
           sendResult(id, { stopReason: 'end_turn' });
           return;
         }

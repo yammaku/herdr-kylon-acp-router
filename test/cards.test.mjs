@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
   parseNewArgs,
+  normalizeSessionName,
   buildProviderLaunchArgv,
   buildNewSessionCardSpec,
   buildHandoverCardSpec,
@@ -147,6 +148,31 @@ test('parseNewArgs & buildProviderLaunchArgv translate --model, --effort, --perm
     permission: 'edits',
   }).argv;
   assert.deepEqual(agyArgv, ['agy', '--mode', 'accept-edits', '--effort', 'medium']);
+
+  // Card defaults resolve Antigravity model+effort directly into `gemini-4-neon-xhigh` and clamp unsupported Carbon effort
+  const agyNeonXhigh = buildProviderLaunchArgv({
+    preset: presets.agy,
+    toProvider: 'agy',
+    effort: 'xhigh',
+    permission: 'bypass',
+    useDefaultModel: true,
+  }).argv;
+  assert.deepEqual(agyNeonXhigh, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-xhigh']);
+
+  const agyCarbonClamped = buildProviderLaunchArgv({
+    preset: presets.agy,
+    toProvider: 'agy',
+    model: 'gemini-4-carbon',
+    effort: 'xhigh',
+    useDefaultModel: true,
+  }).argv;
+  assert.deepEqual(agyCarbonClamped, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-carbon-high']);
+
+  // Session name auto-normalization handles iOS auto-caps, spaces, punctuation, and pure CJK
+  assert.equal(normalizeSessionName('Performance-chief'), 'performance-chief');
+  assert.equal(normalizeSessionName('  Performance Chief / v2  '), 'performance-chief-v2');
+  assert.equal(normalizeSessionName('性能优化'), '');
+  assert.equal(normalizeSessionName(''), '');
 });
 
 test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card parsers enforce unique fieldIds and strict Interaction slicing', async () => {
@@ -223,7 +249,7 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     const sess = await harness.sendReq({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir } });
     const sid = sess.resp.result.sessionId;
 
-    // 1. Bare `!new` in Project Room emits native 6-field form card
+    // 1. Bare `!new` in Project Room emits 3-provider picker card with per-provider modals in Provider->Model->Effort->Perm->Name->Task order
     const newCardRes = await harness.sendReq({
       jsonrpc: '2.0',
       id: 3,
@@ -236,22 +262,23 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
         }],
       },
     });
-    assert.match(newCardRes.notifications[0].params.update.content.text, /请在下方卡片填写/);
+    assert.match(newCardRes.notifications[0].params.update.content.text, /请在下方卡片/);
     assert.equal(publishedUi.length, 1);
     const compiledNew = compileKylonCard(publishedUi[0].cardSpecs[0]);
+    assert.equal(compiledNew.actions.length, 3);
+    assert.deepEqual(
+      compiledNew.actions.map((a) => a.actionId),
+      ['new_provider_agy', 'new_provider_claude', 'new_provider_codex']
+    );
     const newIds = collectAllFieldIds(compiledNew);
     assert.equal(new Set(newIds).size, newIds.length);
-    assert.deepEqual(newIds, [
-      'new_session_name',
-      'new_session_provider',
-      'new_session_effort',
-      'new_session_perm',
-      'new_session_model',
-      'new_session_task',
-    ]);
+    assert.deepEqual(
+      compiledNew.actions[0].input.fields.map((f) => f.fieldId),
+      ['new_agy_model', 'new_agy_effort', 'new_agy_perm', 'new_agy_name', 'new_agy_task']
+    );
 
-    // 2. Submitting `!new` card spawns session with exact flags + multiline task
-    const submitNew = await harness.sendReq({
+    // 2. Submitting Antigravity modal with uppercase `Performance-chief`, `xhigh`, `bypass`, and omitted model auto-normalizes name & picks `gemini-4-neon-xhigh`
+    const submitNewAgy = await harness.sendReq({
       jsonrpc: '2.0',
       id: 4,
       method: 'session/prompt',
@@ -261,26 +288,26 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
           type: 'text',
           text:
             '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_new_2\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
-            'UI card summary: 在 project-coding 新建本机 Chief 会话。点「确认新建并启动」立刻拉起，点「暂不新建」保持现状。\n' +
-            'Interaction: Owner clicked "确认新建并启动"; new_session_name="chief4", new_session_provider="claude", new_session_effort="high", new_session_perm="edits", new_session_model="claude-sonnet-4-5", new_session_task="第一行\\n第二行\\"引号\\""',
+            'UI card summary: 在 project-coding 新建本机 Chief 会话：先选平台（Antigravity (Gemini) / Claude Code / Codex）。\n' +
+            'Interaction: Owner clicked "Antigravity (Gemini)"; new_agy_effort="xhigh", new_agy_perm="bypass", new_agy_name="Performance-chief", new_agy_task="第一行\\n第二行\\"引号\\""',
         }],
       },
     });
-    assert.match(submitNew.notifications[0].params.update.content.text, /已在本机拉起新会话 `chief4`/);
-    assert.match(submitNew.notifications[0].params.update.content.text, /threads\/thr_chief4/);
+    assert.match(submitNewAgy.notifications[0].params.update.content.text, /已在本机拉起新会话 `performance-chief`/);
+    assert.match(submitNewAgy.notifications[0].params.update.content.text, /gemini-4-neon-xhigh/);
+    assert.match(submitNewAgy.notifications[0].params.update.content.text, /threads\/thr_performance-chief/);
     assert.equal(runCalls.length, 1);
+    assert.equal(runCalls[0].name, 'performance-chief');
     assert.deepEqual(runCalls[0].argv, [
-      'claude',
-      '--permission-mode',
-      'acceptEdits',
+      'agy',
+      '--dangerously-skip-permissions',
       '--model',
-      'claude-sonnet-4-5',
-      '--effort',
-      'high',
+      'gemini-4-neon-xhigh',
       '第一行\n第二行"引号"',
     ]);
+    assert.equal(createdThreads[0].title, 'Performance-chief — project-coding');
 
-    // 3. Project Lobby with 0 unbound sessions STILL emits a card with "新建 Chief" modal button!
+    // 3. Project Lobby with 0 unbound sessions directly shows the 3 provider modal buttons!
     const lobbyZero = await harness.sendReq({
       jsonrpc: '2.0',
       id: 5,
@@ -296,13 +323,13 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     assert.match(lobbyZero.notifications[0].params.update.content.text, /新建 Chief/);
     assert.equal(publishedUi.length, 2);
     const compiledLobbyZero = compileKylonCard(publishedUi[1].cardSpecs[0]);
-    assert.equal(compiledLobbyZero.actions.length, 1);
-    assert.equal(compiledLobbyZero.actions[0].actionId, 'lobby_open_new_modal');
+    assert.equal(compiledLobbyZero.actions.length, 3);
+    assert.equal(compiledLobbyZero.actions[0].actionId, 'lobby_provider_agy');
     assert.equal(compiledLobbyZero.actions[0].input.presentation, 'modal');
     const zeroIds = collectAllFieldIds(compiledLobbyZero);
     assert.equal(new Set(zeroIds).size, zeroIds.length);
 
-    // 4. Submitting Lobby "新建 Chief" modal spawns chief5 directly
+    // 4. Submitting Lobby Codex modal with pure Chinese name auto-allocates `chief2` & keeps Chinese title + default GPT-6.3-Astra
     const submitModal = await harness.sendReq({
       jsonrpc: '2.0',
       id: 6,
@@ -313,21 +340,24 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
           type: 'text',
           text:
             '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_lobby_modal\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
-            'UI card summary: 项目大厅快捷入口（project-coding）：点「新建 Chief」启动新会话。\n' +
-            'Interaction: Owner clicked "新建 Chief"; lobby_new_name="chief5", lobby_new_provider="codex", lobby_new_effort="xhigh", lobby_new_perm="bypass"',
+            'UI card summary: 项目大厅快捷入口（project-coding）：点选平台直接新建 Chief。\n' +
+            'Interaction: Owner clicked "Codex"; lobby_codex_effort="xhigh", lobby_codex_perm="bypass", lobby_codex_name="性能优化"',
         }],
       },
     });
-    assert.match(submitModal.notifications[0].params.update.content.text, /已在本机拉起新会话 `chief5`/);
+    assert.match(submitModal.notifications[0].params.update.content.text, /已在本机拉起新会话 `chief2`/);
     assert.equal(runCalls.length, 2);
     assert.deepEqual(runCalls[1].argv, [
       'codex',
       '--dangerously-bypass-approvals-and-sandbox',
+      '--model',
+      'gpt-6.3-astra',
       '-c',
       'model_reasoning_effort="xhigh"',
     ]);
+    assert.equal(createdThreads[1].title, '性能优化 (chief2) — project-coding');
 
-    // 5. Lobby with 2 unbound sessions keeps open_session_target AND adds modal with all unique fieldIds
+    // 5. Lobby with 2 unbound sessions keeps open_session_target AND clicking "新建 Chief" opens the 3-provider picker card!
     liveTerminals.push(
       { name: 'unbound1', state: 'live', cwd: '/tmp/demo-repo', agent: 'antigravity', status: 'idle' },
       { name: 'unbound2', state: 'live', cwd: '/tmp/demo-repo', agent: 'claude-code', status: 'idle' }
@@ -343,9 +373,28 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     const twoIds = collectAllFieldIds(compiledLobbyTwo);
     assert.equal(new Set(twoIds).size, twoIds.length);
     assert.ok(twoIds.includes('open_session_target'));
-    assert.ok(twoIds.includes('lobby_new_name'));
+    assert.ok(compiledLobbyTwo.actions.some((a) => a.actionId === 'lobby_open_new_picker'));
 
-    // Cancel `!new` card does not false-trigger when summary mentions both labels
+    const openPickerRes = await harness.sendReq({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text:
+            '[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Trigger message: m_lobby_open_picker\n[User Request]\nAuthor: Owner (human, `user_owner`)\n' +
+            'UI card summary: 选择要挂载到 project-coding 的本机会话，或直接点「新建 Chief」。\n' +
+            'Interaction: Owner clicked "新建 Chief"',
+        }],
+      },
+    });
+    assert.match(openPickerRes.notifications[0].params.update.content.text, /先在下方卡片选择模型平台/);
+    assert.equal(publishedUi.length, 3);
+    assert.equal(compileKylonCard(publishedUi[2].cardSpecs[0]).actions[0].actionId, 'new_provider_agy');
+
+    // Cancel legacy `!new` card does not false-trigger when summary mentions both labels
     const cancelParsed = parseNewSessionCardInteraction(
       'UI card summary: 点「确认新建并启动」立刻拉起，点「暂不新建」保持现状。\nInteraction: Owner clicked "暂不新建"'
     );
@@ -463,7 +512,7 @@ test('!menu emits 4-button thread control card and routes switch, now, last, and
     });
     assert.match(switchClick.notifications[0].params.update.content.text, /当前线程活跃会话/);
     assert.equal(publishedUi.length, 2);
-    assert.ok(collectAllFieldIds(compileKylonCard(publishedUi[1].cardSpecs[0])).includes('switch_provider'));
+    assert.equal(compileKylonCard(publishedUi[1].cardSpecs[0]).actions[0].actionId, 'switch_provider_claude');
 
     // 3. Clicking "拉取最新完整回复" runs `!last`
     const lastClick = await harness.sendReq({
