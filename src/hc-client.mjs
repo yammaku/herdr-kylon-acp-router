@@ -61,10 +61,11 @@ export function createHcClient(hcBin = 'hc') {
       return stdout.trim();
     },
 
-    async run({ name, cwd, argv = [], labels = {}, noParent = true, bg = true } = {}) {
+    async run({ name, cwd, argv = [], labels = {}, noParent = true, bg = true, keep = false } = {}) {
       const args = ['run'];
       if (bg) args.push('--bg');
       if (noParent) args.push('--no-parent');
+      if (keep) args.push('--keep');
       if (name) args.push('--name', name);
       if (cwd) args.push('--cwd', cwd);
       for (const [k, v] of Object.entries(labels)) {

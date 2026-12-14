@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import {
   extractNewReply,
   extractLatestTurnReply,
@@ -18,6 +19,7 @@ import {
   markRouteHandedOver,
   updateRouteSwitchState,
   clearRoutePendingHandoff,
+  resolveProject,
 } from './config.mjs';
 import { formatThreadLink } from './kylon-threads.mjs';
 import { buildBlockedDialogPayload } from './blocked-dialog.mjs';
@@ -1479,6 +1481,23 @@ export function buildSpawnArgvForSwitch({
   });
 }
 
+function makeHerdrTabId() {
+  return `tb${randomBytes(16).toString('hex')}`;
+}
+
+async function bestEffortRenameHerdrTab(tabId, name, { herdrAppBin, delayMs = 700 } = {}) {
+  if (!tabId || !name) return false;
+  const bin = herdrAppBin || process.env.HERDR_APP_BIN || 'herdr-app';
+  if (delayMs > 0) {
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return new Promise((resolve) => {
+    execFile(bin, ['do', 'tab.rename', '--id', tabId, '--name', String(name).slice(0, 64)], { timeout: 4000 }, (err) => {
+      resolve(!err);
+    });
+  });
+}
+
 async function spawnNewSession({
   sessionName,
   presetKey,
@@ -1548,6 +1567,9 @@ async function spawnNewSession({
     useDefaultModel: fromCard,
   });
 
+  const herdrSpaceId = String(project?.herdrSpaceId || '').trim();
+  const herdrTabId = herdrSpaceId ? makeHerdrTabId() : '';
+
   await hc.run({
     name: cleanName,
     cwd: project.repoPath,
@@ -1555,10 +1577,19 @@ async function spawnNewSession({
     labels: {
       kylon_room: parsed.roomId,
       kylon_origin: 'kylon_new',
+      ...(herdrSpaceId ? { 'herdr.space': herdrSpaceId, 'herdr.tab': herdrTabId } : {}),
     },
     noParent: true,
     bg: true,
+    keep: Boolean(herdrSpaceId),
   });
+
+  if (herdrSpaceId && herdrTabId && config?.herdrAppBin !== false) {
+    await bestEffortRenameHerdrTab(herdrTabId, rawDisplayName || cleanName, {
+      herdrAppBin: config?.herdrAppBin,
+      delayMs: 500,
+    }).catch(() => false);
+  }
 
   const extraTags = [
     resolvedModel || '',
@@ -2352,6 +2383,12 @@ async function handleSwitchCommand({
       spawnedModel = resolvedModel || '';
       spawnedEffort = resolvedEffort || '';
 
+      const switchProject = resolveProject(config, parsed);
+      const herdrSpaceId = String(
+        oldInfo?.labels?.['herdr.space'] || switchProject?.herdrSpaceId || ''
+      ).trim();
+      const herdrTabId = herdrSpaceId ? makeHerdrTabId() : '';
+
       await hc.run({
         name: toTarget,
         cwd: targetCwd || undefined,
@@ -2360,10 +2397,19 @@ async function handleSwitchCommand({
           kylon_room: parsed?.roomId || route.match?.roomId || '',
           kylon_thread: parsed?.threadRootId || route.match?.threadRootId || '',
           kylon_origin: 'kylon_switch',
+          ...(herdrSpaceId ? { 'herdr.space': herdrSpaceId, 'herdr.tab': herdrTabId } : {}),
         },
         noParent: true,
         bg: true,
+        keep: Boolean(herdrSpaceId),
       });
+
+      if (herdrSpaceId && herdrTabId && config?.herdrAppBin !== false) {
+        await bestEffortRenameHerdrTab(herdrTabId, toTarget, {
+          herdrAppBin: config?.herdrAppBin,
+          delayMs: 500,
+        }).catch(() => false);
+      }
 
       bootedInfo = await waitBrieflyForBoot(hc, toTarget, handoffOptions.bootWaitMs ?? 8000);
     }

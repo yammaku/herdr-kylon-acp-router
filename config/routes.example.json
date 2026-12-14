@@ -1,6 +1,7 @@
 {
   "hcBin": "hc",
   "kylonBin": "kylon",
+  "herdrAppBin": "herdr-app",
   "defaultMode": "reply",
   "waitChunkSeconds": 90,
   "maxWaitRounds": 6,
@@ -53,6 +54,7 @@
       "roomName": "my-project-coding",
       "repoPath": "/path/to/your/repo",
       "defaultPreset": "agy",
+      "herdrSpaceId": "",
       "autoAttachNamedSessions": true,
       "description": "Project coding lobby"
     }

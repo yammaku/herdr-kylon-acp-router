@@ -184,6 +184,7 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     cfgPath,
     JSON.stringify({
       hcBin: 'mock-hc',
+      herdrAppBin: false,
       defaultMode: 'reply',
       allowedUserIds: ['user_owner'],
       spawnPresets: {
@@ -192,7 +193,13 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
         codex: { label: 'Codex', cmd: ['codex', '--full-auto'], taskPositional: true },
       },
       projects: [
-        { roomId: 'room_project', roomName: 'project-coding', repoPath: '/tmp/demo-repo', defaultPreset: 'agy' },
+        {
+          roomId: 'room_project',
+          roomName: 'project-coding',
+          repoPath: '/tmp/demo-repo',
+          defaultPreset: 'agy',
+          herdrSpaceId: 'sp_demo_project_123',
+        },
       ],
       routes: [
         {
@@ -303,6 +310,9 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     assert.match(submitNewAgy.notifications[0].params.update.content.text, /threads\/thr_performance-chief/);
     assert.equal(runCalls.length, 1);
     assert.equal(runCalls[0].name, 'performance-chief');
+    assert.equal(runCalls[0].keep, true);
+    assert.equal(runCalls[0].labels['herdr.space'], 'sp_demo_project_123');
+    assert.match(runCalls[0].labels['herdr.tab'], /^tb[a-f0-9]{32}$/);
     assert.deepEqual(runCalls[0].argv, [
       'agy',
       '--dangerously-skip-permissions',
