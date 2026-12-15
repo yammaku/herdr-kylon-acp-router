@@ -42,8 +42,7 @@
     "codex": {
       "label": "Codex",
       "cmd": [
-        "codex",
-        "--no-daemon"
+        "codex"
       ],
       "taskPositional": true
     }
@@ -55,23 +54,11 @@
       "repoPath": "/path/to/your/repo",
       "defaultPreset": "agy",
       "herdrSpaceId": "",
-      "autoAttachNamedSessions": true,
+      "autoAttachNamedSessions": false,
+      "promptAttachNewSessions": true,
       "description": "Project coding lobby"
     }
   ],
-  "routes": [
-    {
-      "id": "my-project-chief1",
-      "match": {
-        "roomId": "<YOUR_PROJECT_ROOM_ID>",
-        "roomName": "my-project-coding",
-        "threadRootId": "<YOUR_THREAD_ROOT_ID>"
-      },
-      "target": "chief1",
-      "title": "chief1 — my-project",
-      "mode": "reply",
-      "description": "Dedicated session thread for chief1"
-    }
-  ],
+  "routes": [],
   "fallbackTarget": null
 }

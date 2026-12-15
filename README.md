@@ -1,73 +1,170 @@
 # herdr-kylon-acp-router
 
-Zero-LLM ACP (Agent Client Protocol) router that connects Kylon rooms and threads directly to persistent local [`herdr-core`](https://herdr.dev/core/) (`hc`) CLI agent sessions — supporting **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, and any terminal agent speaking OSC 7501.
+Zero-LLM ACP (Agent Client Protocol) router that connects **Kylon** rooms and threads directly to persistent local [`herdr-core`](https://herdr.dev/core/) (`hc`) CLI coding agent sessions — supporting **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, and any terminal agent speaking [OSC 7501](https://herdr.dev/core/).
 
-## Highlights
+```mermaid
+flowchart LR
+    U["You (Kylon Mobile / Desktop)"] <-->|"Threads · Interactive Cards · Files"| K["Kylon External Agent (ACP)"]
+    K <-->|"Zero-LLM Node.js Router"| R["herdr-kylon-acp-router"]
+    R <-->|"hc JSON + Native JSONL Logs"| H["Local herdr-core (hc) Sessions"]
+    H --> A1["Antigravity (agy)"]
+    H --> A2["Claude Code (claude)"]
+    H --> A3["Codex (codex)"]
+    W["herdr-watchd (Optional Tier 2)"] -.->|"Async Push · Blocked-Dialog Cards"| U
+    H -.-> W
+```
 
-- **Zero extra LLM tokens in the bridge**: Pure Node.js ACP v1 server (`bin/herdr-acp-router.mjs`) talking directly to `hc` over JSON.
-- **Agent-agnostic core**: Generic queue, reaction feedback (`👀` / `⏰` / `✅` / `🔥`), foreground-idle detection, and blocked-permission-dialog 1-tap approval cards work across all CLI agents; CLI-specific transcript readers are isolated in adapters.
-- **1-Session-1-Thread Project Lobby**: Keep a room's main timeline as a session directory while each live `hc` agent gets its own dedicated Kylon thread (`!new`, `!open`, `!handover`, `!bind`, `!sessions`).
-- **In-Thread Cross-Model Switching (`!switch`)**: Switch a live thread between `agy`, `claude`, and `codex` without creating a new thread or asking an out-of-quota model to write a handover doc. Extracts context directly from the outgoing CLI's native transcript (`jsonl`, inheriting its latest compaction checkpoint + clean post-compaction turns + live git/workspace state), parks the old session, injects a compact file pointer lazily on the next turn, and uses returning-provider deltas when switching back. Send bare `!switch` for a mobile-friendly native Kylon selection card (provider, reasoning effort, permission mode, reuse vs fresh, optional model).
-- **Rich Bidirectional Media**: Inbound Kylon attachments are staged beside the terminal via `hc put`; outbound `KYLON_ATTACH`, `KYLON_HTML`, and `KYLON_CARD` directives upload local files and render inline HTML previews or interactive mobile cards automatically (both synchronously and asynchronously via `herdr-watchd`).
-- **Hard Isolation by Default**: Enforces `allowedUserIds` allowlisting, suppresses agent-to-agent loops, keeps webhook credentials outside git (`~/.config/herdr-acp-router/webhooks.json`, mode `0600`), and never interrupts active foreground/background turns without explicit confirmation (`!now` / `!stop` / `--force`).
+## Why This Exists
+
+- **Zero extra LLM tokens in the bridge**: Pure Node.js ACP v1 server (`bin/herdr-acp-router.mjs`) with zero npm runtime dependencies. Every control command (`!new`, `!menu`, `!switch`, `!handover`, `!sessions`) executes deterministically in milliseconds.
+- **Native JSONL transcript reading across all 3 CLIs**: Reads clean, untruncated Markdown directly from local native logs for **Antigravity** (`transcript_full.jsonl`), **Claude Code** (`~/.claude/projects/.../*.jsonl`, filtering mid-tool narration), and **Codex** (`~/.codex/sessions/.../rollout-*.jsonl`, preferring `final_answer`), with generic terminal-screen extraction as a universal fallback for any other CLI.
+- **Card-first mobile UX**: Provider-first `!new` and `!switch` modals, a 4-action `!menu` thread control panel, 1-tap blocked-permission-dialog approval cards, and zero-skill 1-tap mount cards whenever a Chief spawns a new top-level session (never silently cluttering your room).
+- **In-thread cross-model switching (`!switch`)**: Switch a live thread between `agy`, `claude`, and `codex` in place without losing context or creating a new thread. Extracts the outgoing model's latest compaction checkpoint + clean recent turns + git state directly from disk, parks the old session, and resumes incrementally when switching back.
+- **Hard isolation by default**: Enforces `allowedUserIds` allowlisting, suppresses agent-to-agent loops, keeps secrets/webhooks outside git (`mode 0600`), and queues messages (`⏰`) while a Chief is busy unless you explicitly interrupt (`!now` / `!stop`).
+
+---
 
 ## Prerequisites
 
-- Node.js 20+
-- [`herdr-core`](https://herdr.dev/core/) (`hc`) installed and on `PATH`
-- Kylon CLI (`kylon`) installed and authenticated for your workspace
-- One or more local CLI agents (`agy`, `claude`, `codex`)
+| Dependency | Required? | What it is | Install |
+| --- | --- | --- | --- |
+| **Node.js 20+** | Required | Runtime for the router and watcher | [nodejs.org](https://nodejs.org/) or `brew install node` |
+| **[`herdr-core`](https://herdr.dev/core/) (`hc`)** | Required | Open-source persistent terminal runtime for coding agents (CLI only — no GUI needed) | `curl -fsSL https://releases.herdr.dev/core/install.sh \| sh` |
+| **Kylon CLI (`kylon`)** | Required | Connects your local ACP router to your Kylon workspace | `curl -fsSL https://api.kylon.io/install.sh \| sh` then `kylon login` |
+| **Local Coding CLI** | Required (1+) | At least one of **Claude Code** (`claude`), **Antigravity** (`agy`), or **Codex** (`codex`) | Install and sign in to your preferred CLI(s) |
+| **Herdr App (`herdr-app`)** | Optional | Native desktop/mobile GUI built on `herdr-core`; if installed, `!new` / `!switch` / mount cards auto-place sessions into a named Space tab | [herdr.dev](https://herdr.dev/) (skip if you only want Kylon + `hc`) |
 
-## Quick Start
+> **Note on `herdr-core` vs Herdr App:** You only need the lightweight open-source **`herdr-core` (`hc`)** CLI to run this router. The Herdr desktop/mobile app is completely optional.
 
-1. **Create your local routing config** (gitignored):
+---
 
-   ```bash
-   cp config/routes.example.json config/routes.json
-   ```
+## Option A — Let Your Local Coding Agent Set It Up (Fastest)
 
-   Edit `config/routes.json` with your Kylon `allowedUserIds`, `roomId`, `repoPath`, and binary paths (if not on `PATH`).
+If you already use **Claude Code**, **Antigravity**, or **Codex** on the machine that will host your sessions, clone this repo and paste this prompt into your agent:
 
-2. **Install the minimal agent bridge skill (optional but recommended)** so local CLI sessions know the `KYLON_ATTACH`, `KYLON_HTML`, and `KYLON_CARD` output conventions:
-
-   ```bash
-   mkdir -p ~/.agents/skills/coding-room-bridge
-   cp templates/coding-room-bridge/SKILL.md ~/.agents/skills/coding-room-bridge/SKILL.md
-   ```
-
-3. **Link the router to your Kylon External Agent**:
-
-   ```bash
-   kylon agent link --url "<your-kylon-agent-link-url>" -- node /path/to/herdr-kylon-acp-router/bin/herdr-acp-router.mjs
-   ```
-
-4. **(Optional) Start the background watcher daemon (`herdr-watchd`)** for proactive async replies, background subagent updates, blocked-dialog approval cards, and auto-attaching new named sessions:
-
-   - Run directly: `node bin/herdr-watchd.mjs`
-   - Or configure macOS `launchd` using `templates/io.herdr.acp-watcher.plist.example`.
-   - Webhook endpoints (optional, for proactive push and session spawning) live outside git at `~/.config/herdr-acp-router/webhooks.json` (mode `0600`). See `automation/` for ready-to-use Kylon Webhook Automation scripts.
-
-## Control Commands (Zero-LLM)
-
-Inside any linked room or session thread (card-first on mobile, CLI fallback always available):
-
-- `!new` — Open an interactive Kylon provider-picker card in a Project Room (`agy` / `claude` / `codex`); tapping a provider opens an instant modal to pick model, reasoning effort, permission mode, and optional name (auto-normalized), then opens a ready-to-chat dedicated thread for your first prompt (also reachable directly from the persistent Project Lobby card).
-- `!new <name> [agy|claude|codex] [--model <id>] [--effort <level>] [--perm <mode>] [task]` — Direct CLI form of `!new`.
-- `!menu` / `!panel` — Inside any bound session thread, open a 4-action quick control card (Switch Model, Interrupt & Send New Prompt, Fetch Latest Full Reply, Stop Current Turn with confirmation).
-- `!switch` — Open an interactive Kylon selection card to switch model (`agy` / `claude` / `codex`), reasoning effort, permission mode, or fresh vs returning-delta session in the same thread.
-- `!switch <agy|claude|codex> [--model <id>] [--effort low|medium|high|xhigh|max] [--perm bypass|auto|edits|plan|ask] [--fresh] [--force]` — Direct CLI form of `!switch`.
-- `!switch preview` — Dry-run context extraction and inspect quality/token estimate without switching.
-- `!open <name|address> [title]` — Attach an existing live `hc` session to a dedicated thread.
-- `!handover` / `!handover <old> <new> [title]` — Open an interactive selection card (or run directly) to archive the old session's thread, open a successor thread, and link both.
-- `!sessions` / `!status` — Inspect live `hc` sessions and thread bindings (Project Room main timeline emits the persistent Lobby card).
-- `!bind <name|address>` / `!unbind` / `!routes` — Manage thread-to-session bindings.
-- `!last` / `!screen [lines]` — Pull the latest completed reply (with cards/attachments) or raw terminal screen.
-- `!now <prompt>` / `!stop` / `!keys <keys...>` — Interrupt immediately, stop a turn, or send keys to a blocked dialog.
-
-## Testing
-
-```bash
-npm test
+```text
+Clone https://github.com/yammaku/herdr-kylon-acp-router (or open this repo),
+read docs/AGENT_SETUP.md, and set up Tier 1 (Core Bridge) for me on this machine.
+Pause and ask me whenever browser login or a Kylon one-time agent link URL is needed.
+Run `npm test` and `npm run doctor` at the end to verify everything is healthy.
 ```
 
-Tests automatically run against an isolated temporary `HERDR_DATA_DIR` so live state, watches, watermarks, and handoffs are never touched.
+The agent will follow [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) step by step: check prerequisites with `npm run doctor -- --json`, generate `config/routes.json` via `npm run init`, help you link the Kylon External Agent, and optionally set up Tier 2 background push.
+
+---
+
+## Option B — Manual Setup
+
+Setup is split into two tiers. **Start with Tier 1 (~2 minutes)** — you get full live chat, cards, attachments, `!new`, `!menu`, and `!switch` with zero background daemons or webhooks. Add Tier 2 later if you want proactive push notifications while you're away from your desk.
+
+### Tier 1 — Core Bridge (~2 minutes)
+
+1. **Clone the repository**:
+   ```bash
+   git clone https://github.com/yammaku/herdr-kylon-acp-router.git
+   cd herdr-kylon-acp-router
+   ```
+
+2. **Run the setup wizard** (auto-detects `hc`, `kylon`, `agy`, `claude`, `codex`, and writes gitignored `config/routes.json`):
+   ```bash
+   npm run init
+   ```
+   Need to find your Kylon IDs?
+   - **Your Kylon user ID (`user_xxx`)**: run `kylon status` (or `kylon workspace member list --scope-workspace <workspaceId>`).
+   - **Your Project Room ID**: open your coding room in Kylon and copy the segment after `/rooms/` in the URL, or run `kylon workspace room list --scope-workspace <workspaceId>`.
+   - Prefer non-interactive setup? Run `node bin/herdr-acp-setup.mjs --help` for all CLI flags.
+
+3. **Run the built-in doctor** to verify every Tier 1 check is green:
+   ```bash
+   npm run doctor
+   ```
+
+4. **Create and link your Kylon External Agent**:
+   - In Kylon, open **Agents → Add External Agent → Custom (ACP)**, name it (e.g. `Coding Chief`), add it to your project room (setting it as the room's default agent is recommended), and copy the **one-time Link URL**.
+   - Link the router (use the exact command printed by `npm run init`):
+     ```bash
+     kylon agent link --url "<YOUR_KYLON_AGENT_LINK_URL>" -- "$(command -v node)" "$(pwd)/bin/herdr-acp-router.mjs"
+     ```
+
+5. **Try it in Kylon**:
+   - Open your project room's main timeline and send `!sessions` or `!new`.
+   - Pick a platform button (**Antigravity / Claude Code / Codex**), confirm model/effort/permission/name, then open the newly created thread and send your first task.
+
+### Tier 2 — Optional Background Push & Watchdog (+3 minutes)
+
+Add Tier 2 when you want:
+- Proactive thread pushes when a long turn or background subagent finishes later
+- Automatic 1-tap approval cards when a terminal pauses on a confirmation prompt
+- Async rich attachments (`KYLON_ATTACH` / `KYLON_HTML` / `KYLON_CARD`) and async 1-tap mount cards
+
+1. **Create your local webhook config outside git** (`mode 0600`):
+   ```bash
+   mkdir -p ~/.config/herdr-acp-router
+   cp config/webhooks.example.json ~/.config/herdr-acp-router/webhooks.json
+   chmod 600 ~/.config/herdr-acp-router/webhooks.json
+   ```
+   Fill in your Kylon Webhook Automation URLs using the ready-to-use scripts in [`automation/`](automation/) (`chief-notify.ts` for `url`, `session-spawner.ts` for optional `spawnUrl`, and an external-agent rich-delivery webhook for `richUrl`).
+
+2. **Start `herdr-watchd`**:
+   - **macOS (`launchd`)**:
+     ```bash
+     node bin/herdr-acp-setup.mjs init --write-plist
+     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.herdr.acp-watcher.plist
+     ```
+   - **Linux / foreground**:
+     ```bash
+     npm run watch
+     ```
+     (Or wrap `node /path/to/herdr-kylon-acp-router/bin/herdr-watchd.mjs` in a `systemd --user` unit.)
+
+3. **Re-run `npm run doctor`** to confirm Tier 2 shows `[OK]`.
+
+---
+
+## Card-First Workflow & Commands (Zero-LLM)
+
+All routine controls work via native mobile-friendly Kylon cards; CLI forms stay available as fallback:
+
+| Command | Where to send | What it does |
+| --- | --- | --- |
+| `!new` | Project room main timeline | Opens 3 provider buttons (`Antigravity` / `Claude Code` / `Codex`) → instant modal (`Model → Effort → Permission → Optional Name`) → creates dedicated thread & places session in Herdr Space |
+| `!new <name> [agy\|claude\|codex] [flags]` | Project room | Direct CLI form (`--model`, `--effort`, `--perm`) |
+| `!sessions` / `!status` | Room or thread | Lists live `hc` sessions and thread bindings (main timeline includes persistent Lobby + mount card) |
+| `!menu` / `!panel` | Session thread | Opens 4-action thread control card (Switch Model · Interrupt & Send · Fetch Full Reply · Stop Turn) |
+| `!switch` | Session thread | Opens 3-provider model-switch card + handover preview; parks old session and carries native transcript context cleanly |
+| `!switch <agy\|claude\|codex> [flags]` | Session thread | Direct CLI form (`--model`, `--effort`, `--perm`, `--fresh`, `--force`, or `!switch preview`) |
+| `!open <name\|address> [title]` | Project room | Mounts an existing live `hc` session into a dedicated thread |
+| `!handover` | Project room | Opens selection card (or `!handover <old> <new> [title]`) to archive an old thread and link its successor |
+| `!last` / `!screen [lines]` | Session thread | Pulls the latest complete native reply (with cards/attachments) or raw terminal screen |
+| `!now <prompt>` / `!stop` | Session thread | Interrupts a running turn immediately (`🔥`) or stops it cleanly without killing the session |
+| `!keys <keys...>` | Session thread | Sends keystrokes (`!keys enter`, `!keys down enter`, `!keys esc`) to a blocked dialog |
+| `!bind <target>` / `!unbind` / `!routes` | Thread / anywhere | Manages thread-to-session bindings |
+
+### Zero-Skill 1-Tap Mount Cards
+
+By default (`autoAttachNamedSessions: false`, `promptAttachNewSessions: true`), temporary helpers spawned by a Chief never clutter your Kylon room. Whenever a Chief spawns a brand-new live top-level named session (`parent == null`) in your repo, the router automatically attaches a 1-tap **"Mount as dedicated thread / Ignore"** card right below the reply — zero Kylon skills required on the agent side.
+
+### Customizing Models
+
+The `!new` and `!switch` modals ship with sensible defaults for `agy`, `claude`, and `codex`, and always let you override any model via `--model <id>` or an optional `providerCatalog` block in `config/routes.json`.
+
+---
+
+## Troubleshooting & Testing
+
+- **Health check**: `npm run doctor` (add `-- --json` for machine-readable output).
+- **Automated test suite** (zero impact on live sessions — runs against an isolated temporary `HERDR_DATA_DIR`):
+  ```bash
+  npm test
+  ```
+
+## Security
+
+- **Allowlist enforcement**: `allowedUserIds` mechanically blocks unauthorized human callers before touching `hc`.
+- **Anti-loop guard**: Agent and system messages are ignored by default unless explicitly opted in.
+- **Secret hygiene**: `config/routes.json`, `.state/`, `.watches/`, `.watermarks/`, `.handoffs/`, and `logs/` are gitignored; webhook URLs live outside the repo in `~/.config/herdr-acp-router/webhooks.json` (`0600`).
+- **Sensitive-file protection**: `KYLON_ATTACH` blocks `.env`, SSH keys, `.pem`, credentials, and token files automatically.
+
+## License
+
+[MIT](LICENSE)

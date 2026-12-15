@@ -1,14 +1,35 @@
 {
   "name": "herdr-kylon-acp-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-LLM ACP bridge connecting Kylon rooms and threads to local herdr-core (hc) CLI coding agent sessions (Antigravity, Claude Code, Codex).",
-  "private": true,
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "herdr",
+    "herdr-core",
+    "kylon",
+    "claude-code",
+    "antigravity",
+    "codex",
+    "coding-agent"
+  ],
   "bin": {
-    "herdr-acp-router": "./bin/herdr-acp-router.mjs"
+    "herdr-acp-router": "./bin/herdr-acp-router.mjs",
+    "herdr-acp-setup": "./bin/herdr-acp-setup.mjs",
+    "herdr-watchd": "./bin/herdr-watchd.mjs",
+    "chief-notify": "./bin/chief-notify.mjs",
+    "chief-thread": "./bin/chief-thread.mjs"
   },
   "scripts": {
     "start": "node ./bin/herdr-acp-router.mjs",
+    "watch": "node ./bin/herdr-watchd.mjs",
+    "init": "node ./bin/herdr-acp-setup.mjs init",
+    "doctor": "node ./bin/herdr-acp-setup.mjs doctor",
     "test": "tmp=$(mktemp -d /tmp/herdr-acp-test-XXXXXX); trap 'rm -rf \"$tmp\"' EXIT; HERDR_DATA_DIR=\"$tmp\" node --test --test-concurrency=1 test/*.test.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"
   }

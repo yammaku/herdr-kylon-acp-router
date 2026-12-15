@@ -1,0 +1,8 @@
+{
+  "my-project-coding": {
+    "roomId": "<YOUR_PROJECT_ROOM_ID>",
+    "url": "https://api.kylon.io/webhooks/<YOUR_CHIEF_NOTIFY_WEBHOOK_ID>",
+    "richUrl": "https://api.kylon.io/webhooks/<YOUR_RICH_ASYNC_DELIVERY_WEBHOOK_ID>",
+    "spawnUrl": "https://api.kylon.io/webhooks/<YOUR_SESSION_SPAWNER_WEBHOOK_ID>"
+  }
+}

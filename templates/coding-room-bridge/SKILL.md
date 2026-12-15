@@ -18,4 +18,4 @@ Reply normally in your terminal. Both live replies and later background/timer up
   KYLON_CARD_END
   ```
   The user's tap returns directly as your next message.
-- **Handover (optional)**: New named sessions attach automatically when `autoAttachNamedSessions` is enabled; run `chief-thread open <new> --from <old> --title "<summary>"` when you want explicit handover backlinks.
+- **Handover (optional)**: Only run `chief-thread open <new> --from <old> --title "<summary>"` when you want explicit handover backlinks between threads; otherwise new top-level named sessions automatically offer the user a one-tap mount card.
