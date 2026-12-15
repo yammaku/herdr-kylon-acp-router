@@ -10,6 +10,7 @@ import {
   readCodexTurnReplyWithMeta,
   readNativeTurnReplyWithMeta,
 } from '../src/native-transcript.mjs';
+import { parseClaudeTranscriptTail } from '../src/claude-transcript.mjs';
 import { createWatermarkStore, getKnownTranscriptPath } from '../src/watermark-store.mjs';
 
 test('parseAgyTranscriptTail handles sentText turns, tool narration filtering, peer USER_INPUT isolation, and SYSTEM_MESSAGE wakeups', () => {
@@ -368,3 +369,84 @@ test('parseCodexTranscriptTail and readNativeTurnReplyWithMeta handle Codex fina
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('parseClaudeTranscriptTail filters mid-tool stop_reason=tool_use narrations and keeps only final end_turn replies', () => {
+  const lines = [
+    JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-15T01:20:00Z',
+      message: { role: 'user', content: 'Morning status update please' },
+    }),
+    // Pre-tool narration split across two JSONL lines sharing message.id (stop_reason=tool_use)
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-15T01:20:05Z',
+      message: {
+        id: 'msg_pre1',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [{ type: 'text', text: 'First I will check the campaign notes.' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-15T01:20:06Z',
+      message: {
+        id: 'msg_pre1',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/tmp/notes.md' } }],
+      },
+    }),
+    // Pre-tool narration where line 1 had null stop_reason and line 2 of same message.id carries tool_use
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-15T01:20:10Z',
+      message: {
+        id: 'msg_pre2',
+        role: 'assistant',
+        stop_reason: null,
+        content: [{ type: 'text', text: 'Now I will inspect the latest build status.' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-15T01:20:11Z',
+      message: {
+        id: 'msg_pre2',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }],
+      },
+    }),
+    // Final answer (stop_reason=end_turn, no tool_use)
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-15T01:20:30Z',
+      message: {
+        id: 'msg_final',
+        role: 'assistant',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'All overnight fixes merged cleanly. Ready for your review.' }],
+      },
+    }),
+  ];
+
+  // While still mid-tool (before msg_final): requireSettled=true must return empty instead of narration
+  const midTurn = parseClaudeTranscriptTail(lines.slice(0, 5).join('\n'), {
+    sentText: 'Morning status update please',
+    requireSettled: true,
+  });
+  assert.equal(midTurn.settled, false);
+  assert.equal(midTurn.reply, '');
+
+  // Finished turn: drops all pre-tool narrations and returns only msg_final
+  const finished = parseClaudeTranscriptTail(lines.join('\n'), {
+    sentText: 'Morning status update please',
+  });
+  assert.equal(finished.foundUserTurn, true);
+  assert.equal(finished.settled, true);
+  assert.equal(finished.reply, 'All overnight fixes merged cleanly. Ready for your review.');
+  assert.doesNotMatch(finished.reply, /campaign notes|latest build status/);
+});
+

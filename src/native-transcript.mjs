@@ -941,6 +941,7 @@ export async function readNativeTurnReplyWithMeta(info, options = {}) {
     const reply = await readClaudeTurnReply(info, {
       sentText: options.sentText || '',
       minTimestampMs: options.minTimestampMs || 0,
+      requireSettled: Boolean(options.requireSettled),
       ...(options.claudeProjectsRoot ? { projectsRoot: options.claudeProjectsRoot } : {}),
       ...(options.claudeSessionsRoot ? { sessionsRoot: options.claudeSessionsRoot } : {}),
     }).catch(() => '');

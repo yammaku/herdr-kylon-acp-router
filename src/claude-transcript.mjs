@@ -118,11 +118,90 @@ function normalizeForMatch(text) {
   return String(text || '').replace(/\s+/g, '');
 }
 
+function collectClaudeAssistantReplies(
+  records,
+  startIdx,
+  { minTimestampMs = 0, requireSettled = false, latestOnly = false } = {}
+) {
+  const order = [];
+  const byKey = new Map();
+  let latestTimestampMs = 0;
+
+  for (let i = startIdx; i < records.length; i++) {
+    const rec = records[i];
+    const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
+    if (Number.isFinite(ts) && ts > latestTimestampMs) {
+      latestTimestampMs = ts;
+    }
+    if (!rec || rec.type !== 'assistant' || rec.isApiErrorMessage) continue;
+    if (minTimestampMs > 0 && Number.isFinite(ts) && ts > 0 && ts < minTimestampMs) {
+      continue;
+    }
+    const key = rec.message?.id || `idx_${i}`;
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { text: '', isToolUse: false, ts: 0 };
+      byKey.set(key, entry);
+      order.push(key);
+    }
+    if (Number.isFinite(ts) && ts > entry.ts) {
+      entry.ts = ts;
+    }
+    if (rec.message?.stop_reason === 'tool_use') {
+      entry.isToolUse = true;
+    }
+    const content = rec.message?.content;
+    if (Array.isArray(content) && content.some((b) => b?.type === 'tool_use')) {
+      entry.isToolUse = true;
+    }
+    const text = extractAssistantRecordText(rec);
+    if (text) {
+      entry.text = text;
+    }
+  }
+
+  const finalEntries = [];
+  const allEntries = [];
+  for (const key of order) {
+    const entry = byKey.get(key);
+    if (!entry?.text) continue;
+    allEntries.push(entry);
+    if (!entry.isToolUse) {
+      finalEntries.push(entry);
+    }
+  }
+
+  const settled = finalEntries.length > 0;
+  if (requireSettled && !settled) {
+    return { reply: '', latestTimestampMs, settled: false };
+  }
+
+  // Prefer genuine final assistant messages (`stop_reason !== 'tool_use'` and no `tool_use` blocks)
+  // so Claude Code's mid-tool self-narration never leaks ahead of the actual reply.
+  const chosen = settled ? finalEntries : allEntries;
+  if (latestOnly) {
+    const last = chosen[chosen.length - 1];
+    return {
+      reply: last ? last.text.trim() : '',
+      latestTimestampMs: last?.ts || latestTimestampMs,
+      settled,
+    };
+  }
+  return {
+    reply: chosen.map((e) => e.text).join('\n\n').trim(),
+    latestTimestampMs,
+    settled,
+  };
+}
+
 /**
  * Parse a Claude Code JSONL tail string and extract the assistant prose for the target turn.
  * Skips JSON.parse on giant base64 image `tool_result` lines so scanning multi-MB tails stays <10ms.
  */
-export function parseClaudeTranscriptTail(tailText, { sentText = '', minTimestampMs = 0 } = {}) {
+export function parseClaudeTranscriptTail(
+  tailText,
+  { sentText = '', minTimestampMs = 0, requireSettled = false } = {}
+) {
   const lines = String(tailText || '').split('\n');
   const records = [];
   for (const line of lines) {
@@ -179,25 +258,18 @@ export function parseClaudeTranscriptTail(tailText, { sentText = '', minTimestam
   // 1. If `minTimestampMs > 0` (live turn), collect all assistant text emitted since `minTimestampMs`.
   // 2. Otherwise (e.g. `!last`), collect the latest assistant text record (verifying `last-prompt` matches if `sentCompact` given).
   if (userIdx === -1) {
-    const fallbackOrder = [];
-    const fallbackByKey = new Map();
-    let latestTimestampMs = 0;
-
     if (minTimestampMs > 0) {
-      for (let i = 0; i < records.length; i++) {
-        const rec = records[i];
-        const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
-        if (Number.isFinite(ts) && ts > latestTimestampMs) latestTimestampMs = ts;
-        if (!Number.isFinite(ts) || ts < minTimestampMs) continue;
-        const text = extractAssistantRecordText(rec);
-        if (!text) continue;
-        const key = rec.message?.id || `idx_${i}`;
-        if (!fallbackByKey.has(key)) fallbackOrder.push(key);
-        fallbackByKey.set(key, text);
-      }
-      const reply = fallbackOrder.map((k) => fallbackByKey.get(k)).filter(Boolean).join('\n\n').trim();
-      if (reply) {
-        return { foundUserTurn: true, reply, latestTimestampMs };
+      const collected = collectClaudeAssistantReplies(records, 0, {
+        minTimestampMs,
+        requireSettled,
+      });
+      if (collected.reply) {
+        return {
+          foundUserTurn: true,
+          reply: collected.reply,
+          latestTimestampMs: collected.latestTimestampMs,
+          settled: collected.settled,
+        };
       }
     }
 
@@ -217,51 +289,33 @@ export function parseClaudeTranscriptTail(tailText, { sentText = '', minTimestam
     }
 
     if (lastPromptOk) {
-      for (let i = records.length - 1; i >= 0; i--) {
-        const rec = records[i];
-        const text = extractAssistantRecordText(rec);
-        if (text) {
-          const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
-          return {
-            foundUserTurn: true,
-            reply: text,
-            latestTimestampMs: Number.isFinite(ts) ? ts : 0,
-          };
-        }
+      const collected = collectClaudeAssistantReplies(records, 0, {
+        requireSettled,
+        latestOnly: true,
+      });
+      if (collected.reply) {
+        return {
+          foundUserTurn: true,
+          reply: collected.reply,
+          latestTimestampMs: collected.latestTimestampMs,
+          settled: collected.settled,
+        };
       }
     }
 
-    return { foundUserTurn: false, reply: '', latestTimestampMs: 0 };
+    return { foundUserTurn: false, reply: '', latestTimestampMs: 0, settled: false };
   }
 
-  // Collect assistant text messages after `userIdx`, deduplicating repeated chunks with the same message.id
-  const assistantOrder = [];
-  const assistantByKey = new Map();
-  let latestTimestampMs = 0;
-
-  for (let i = userIdx + 1; i < records.length; i++) {
-    const rec = records[i];
-    const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
-    if (Number.isFinite(ts) && ts > latestTimestampMs) {
-      latestTimestampMs = ts;
-    }
-    const text = extractAssistantRecordText(rec);
-    if (!text) continue;
-    if (minTimestampMs > 0 && Number.isFinite(ts) && ts > 0 && ts < minTimestampMs) {
-      continue;
-    }
-    const key = rec.message?.id || `idx_${i}`;
-    if (!assistantByKey.has(key)) {
-      assistantOrder.push(key);
-    }
-    assistantByKey.set(key, text);
-  }
-
-  const parts = assistantOrder.map((k) => assistantByKey.get(k)).filter(Boolean);
+  // Collect assistant text messages after `userIdx`, preferring final non-tool-use prose
+  const collected = collectClaudeAssistantReplies(records, userIdx + 1, {
+    minTimestampMs,
+    requireSettled,
+  });
   return {
     foundUserTurn: true,
-    reply: parts.join('\n\n').trim(),
-    latestTimestampMs,
+    reply: collected.reply,
+    latestTimestampMs: collected.latestTimestampMs,
+    settled: collected.settled,
   };
 }
 
@@ -391,6 +445,7 @@ export async function readClaudeTurnReply(
   {
     sentText = '',
     minTimestampMs = 0,
+    requireSettled = false,
     projectsRoot = DEFAULT_CLAUDE_PROJECTS_ROOT,
     sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT,
   } = {}
@@ -407,7 +462,7 @@ export async function readClaudeTurnReply(
   for (const windowBytes of [512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024]) {
     try {
       const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
-      const parsed = parseClaudeTranscriptTail(text, { sentText, minTimestampMs });
+      const parsed = parseClaudeTranscriptTail(text, { sentText, minTimestampMs, requireSettled });
       if (parsed.foundUserTurn && parsed.reply) {
         return parsed.reply;
       }
