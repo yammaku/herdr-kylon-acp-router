@@ -415,7 +415,8 @@ export function compileKylonCard(spec) {
         label: String(a.label),
         style: a.style === 'danger' || a.style === 'secondary' ? a.style : 'primary',
       };
-      if (a.description && typeof a.description === 'string') {
+      // Kylon rejects `description` on non-primary actions without a message preview
+      if (a.description && typeof a.description === 'string' && (btn.style === 'primary' || a.preview)) {
         btn.description = a.description.trim();
       }
       if (a.confirm && typeof a.confirm === 'object') {

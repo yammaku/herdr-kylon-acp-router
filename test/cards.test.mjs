@@ -1103,6 +1103,7 @@ test('zero-skill quick-mount card: detects newly spawned top-level sessions on l
     assert.equal(compiled.actions.length, 2);
     assert.equal(compiled.actions[0].actionId, 'open_session_direct:perf-chief');
     assert.equal(compiled.actions[1].actionId, 'open_session_cancel');
+    assert.equal(compiled.actions[1].description, undefined);
     assert.equal(labelsByTarget.get('perf-chief')?.kylon_mount_prompted, '1');
 
     // Clicking "忽略（临时帮手）" inside the thread keeps the room clean

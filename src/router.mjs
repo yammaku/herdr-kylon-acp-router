@@ -682,7 +682,6 @@ export function buildQuickMountCardSpec(newSessions, { roomName = '' } = {}) {
           actionId: 'open_session_cancel',
           label: '忽略（临时帮手）',
           style: 'secondary',
-          description: '保持房间干净，不创建新线程',
         },
       ],
     };
