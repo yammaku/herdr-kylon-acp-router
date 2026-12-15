@@ -19,6 +19,11 @@ import {
   isForegroundPromptIdle,
 } from '../src/reply-extractor.mjs';
 import { readNativeTurnReplyWithMeta } from '../src/native-transcript.mjs';
+import {
+  isPromptAttachEnabled,
+  findNewUnboundTopLevelSessions,
+  buildQuickMountCardSpec,
+} from '../src/router.mjs';
 import { extractRichUiDirectives } from '../src/ui-cards.mjs';
 import { extractAttachmentDirectives } from '../src/attachments.mjs';
 import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
@@ -278,12 +283,56 @@ async function deliverUpdate({
 /**
  * Process one explicit watch ticket tick (written on early-reply handoff or 540s timeout).
  */
+async function attachNewSessionMountCardIfAny({
+  formatted,
+  hc,
+  config,
+  roomId,
+  target,
+  info,
+  seenTerminalAddresses,
+  logger = log,
+}) {
+  if (!formatted || !config || !seenTerminalAddresses) return;
+  const project =
+    (config.projects || []).find((p) => p?.roomId && p.roomId === roomId) ||
+    resolveProjectByCwd(config, info?.cwd || '');
+  if (!isPromptAttachEnabled(project)) return;
+
+  const newlySpawned = await findNewUnboundTopLevelSessions({
+    hc,
+    project,
+    config,
+    knownKeys: seenTerminalAddresses,
+    excludeTargets: new Set([target, info?.address].filter(Boolean)),
+    markPrompted: true,
+  }).catch(() => []);
+
+  if (newlySpawned.length === 0) return;
+  for (const s of newlySpawned) {
+    if (s.address) seenTerminalAddresses.add(s.address);
+    if (s.name) seenTerminalAddresses.add(s.name);
+  }
+  const spec = buildQuickMountCardSpec(newlySpawned, {
+    roomName: project.roomName || '',
+  });
+  if (!spec) return;
+  formatted.cardSpecs = [...(formatted.cardSpecs || []), spec];
+  formatted.hasCard = true;
+  formatted.hasRichPayload = true;
+  logger(
+    `attached 1-tap mount card for newly spawned top-level session(s): ${newlySpawned.map((s) => s.name).join(', ')}`
+  );
+}
+
 export async function processWatchTicket(
   ticket,
   {
     watchStore,
     watermarkStore = null,
     stabilityMap,
+    config = null,
+    seenTerminalAddresses = null,
     hcClientFactory = createHcClient,
     notifyRunner = runChiefNotify,
     richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
@@ -406,6 +455,16 @@ export async function processWatchTicket(
 
     if (delta || !ticket.lastDeliveredText) {
       const formatted = formatNotifyBody(delta, { target: ticket.target, turn: info.turn, isFinal: true });
+      await attachNewSessionMountCardIfAny({
+        formatted,
+        hc,
+        config,
+        roomId: ticket.roomId || '',
+        target: ticket.target,
+        info,
+        seenTerminalAddresses,
+        logger,
+      });
       if (formatted.text || formatted.hasRichPayload) {
         const bodyHash = hashText(formatted.text || formatted.coreText);
         const startChunkIndex =
@@ -487,6 +546,17 @@ export async function processWatchTicket(
         return { action: 'superseded' };
       }
 
+      await attachNewSessionMountCardIfAny({
+        formatted,
+        hc,
+        config,
+        roomId: ticket.roomId || '',
+        target: ticket.target,
+        info,
+        seenTerminalAddresses,
+        logger,
+      });
+
       const delivery = await deliverUpdate({
         formatted,
         target: ticket.target,
@@ -536,6 +606,7 @@ export async function scanBoundSessionsForAsyncWakeups({
   activeTicketTargets = new Set(),
   watermarkStore,
   asyncStabilityMap,
+  seenTerminalAddresses = null,
   hcClientFactory = createHcClient,
   notifyRunner = runChiefNotify,
   richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
@@ -760,6 +831,16 @@ export async function scanBoundSessionsForAsyncWakeups({
       turn: info.turn,
       isFinal: statusState !== 'working',
     });
+    await attachNewSessionMountCardIfAny({
+      formatted,
+      hc,
+      config,
+      roomId: route.match.roomId || '',
+      target,
+      info,
+      seenTerminalAddresses,
+      logger,
+    });
     if (formatted.text || formatted.hasRichPayload) {
       const title = formatted.hasCard ? '异步更新（待确认）' : '异步任务更新';
       const delivery = await deliverUpdate({
@@ -907,27 +988,36 @@ async function runDaemon() {
     if (busy) return;
     busy = true;
     try {
+      const config = await loadConfig().catch(() => null);
       const tickets = await watchStore.list();
       const activeTicketTargets = new Set(tickets.map((t) => t?.target).filter(Boolean));
       for (const ticket of tickets) {
         try {
-          await processWatchTicket(ticket, { watchStore, watermarkStore, stabilityMap });
+          await processWatchTicket(ticket, {
+            watchStore,
+            watermarkStore,
+            stabilityMap,
+            config,
+            seenTerminalAddresses,
+          });
         } catch (err) {
           log(`ticket error target=${ticket?.target}: ${err.message}`);
         }
       }
 
-      try {
-        const config = await loadConfig();
-        await scanBoundSessionsForAsyncWakeups({
-          config,
-          activeTicketTargets,
-          watermarkStore,
-          asyncStabilityMap,
-        });
-        await scanForNewAutoAttachSessions({ config, seenTerminalAddresses });
-      } catch (err) {
-        log(`watchd scan error: ${err.message}`);
+      if (config) {
+        try {
+          await scanBoundSessionsForAsyncWakeups({
+            config,
+            activeTicketTargets,
+            watermarkStore,
+            asyncStabilityMap,
+            seenTerminalAddresses,
+          });
+          await scanForNewAutoAttachSessions({ config, seenTerminalAddresses });
+        } catch (err) {
+          log(`watchd scan error: ${err.message}`);
+        }
       }
     } finally {
       busy = false;

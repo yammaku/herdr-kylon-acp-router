@@ -20,6 +20,7 @@ import {
   updateRouteSwitchState,
   clearRoutePendingHandoff,
   resolveProject,
+  resolveProjectByCwd,
 } from './config.mjs';
 import { formatThreadLink } from './kylon-threads.mjs';
 import { buildBlockedDialogPayload } from './blocked-dialog.mjs';
@@ -539,6 +540,179 @@ function buildAttachSessionCard(unboundLive, roomName, { config = {}, project = 
   };
 }
 
+export function isPromptAttachEnabled(project) {
+  return Boolean(
+    project &&
+      project.repoPath &&
+      !project.autoAttachNamedSessions &&
+      project.promptAttachNewSessions !== false
+  );
+}
+
+/**
+ * Snapshot live named terminal keys (address + name) currently in a project repo before a turn starts.
+ */
+export async function snapshotProjectTopLevelSessions({ hc, project }) {
+  const keys = new Set();
+  if (!hc || typeof hc.list !== 'function' || !project?.repoPath) return keys;
+  let terminals;
+  try {
+    terminals = await hc.list();
+  } catch {
+    return keys;
+  }
+  const repoPrefix = String(project.repoPath).replace(/\/+$/, '');
+  for (const term of terminals || []) {
+    if (!term || term.state !== 'live') continue;
+    const cwd = String(term.cwd || '').replace(/\/+$/, '');
+    if (cwd !== repoPrefix && !cwd.startsWith(`${repoPrefix}/`)) continue;
+    if (term.address) keys.add(term.address);
+    if (term.name) keys.add(term.name);
+  }
+  return keys;
+}
+
+/**
+ * Detect newly spawned live, named, top-level (`parent == null`), unbound sessions inside a
+ * project repo so the router can offer a 1-tap mount card right below the Chief's reply
+ * without requiring the Chief to know any Kylon skill or silently cluttering the room.
+ */
+export async function findNewUnboundTopLevelSessions({
+  hc,
+  project,
+  config,
+  knownKeys = new Set(),
+  excludeTargets = new Set(),
+  markPrompted = true,
+}) {
+  if (!hc || typeof hc.list !== 'function' || !project?.repoPath) return [];
+  let terminals;
+  try {
+    terminals = await hc.list();
+  } catch {
+    return [];
+  }
+
+  const discovered = [];
+  for (const term of terminals || []) {
+    if (!term?.name || term.state !== 'live') continue;
+    if (term.address && knownKeys.has(term.address)) continue;
+    if (knownKeys.has(term.name)) continue;
+    if (excludeTargets.has(term.name) || (term.address && excludeTargets.has(term.address))) continue;
+
+    const matchedProject = resolveProjectByCwd(config, term.cwd);
+    if (!matchedProject || matchedProject.roomId !== project.roomId) continue;
+
+    if (
+      findRouteForTarget(config, {
+        roomId: project.roomId,
+        roomName: project.roomName,
+        target: term.name,
+      }) ||
+      (term.address &&
+        findRouteForTarget(config, {
+          roomId: project.roomId,
+          roomName: project.roomName,
+          target: term.address,
+        }))
+    ) {
+      continue;
+    }
+
+    let info = null;
+    if (typeof hc.get === 'function') {
+      try {
+        info = await hc.get(term.name);
+      } catch {
+        continue;
+      }
+      if (!info || info.state !== 'live') continue;
+      if (info.parent !== null && info.parent !== undefined) continue;
+      if (
+        info.labels?.kylon_thread ||
+        info.labels?.kylon_bind ||
+        info.labels?.kylon_origin === 'kylon_new' ||
+        info.labels?.kylon_mount_prompted
+      ) {
+        continue;
+      }
+    } else if (term.parent !== null && term.parent !== undefined) {
+      continue;
+    }
+
+    discovered.push({
+      name: term.name,
+      address: term.address || '',
+      agent: term.agent || info?.status?.app || info?.foreground?.name || 'agent',
+      where: term.where || '',
+      status: term.status || info?.status?.state || 'live',
+    });
+
+    if (markPrompted && typeof hc.setLabels === 'function') {
+      await hc.setLabels(term.name, { kylon_mount_prompted: '1' }).catch(() => {});
+    }
+  }
+
+  return discovered;
+}
+
+/**
+ * Build a compact 1-tap mount card attached below a Chief reply when a new live top-level
+ * named session appears in the repo. If the user ignores it, the room stays completely clean.
+ */
+export function buildQuickMountCardSpec(newSessions, { roomName = '' } = {}) {
+  const list = Array.isArray(newSessions) ? newSessions.filter((s) => s?.name || s?.address) : [];
+  if (list.length === 0) return null;
+  const roomLabel = roomName || '本房间';
+
+  if (list.length === 1) {
+    const s = list[0];
+    const key = s.name || s.address;
+    return {
+      question: `本轮新检测到 1 个运行中的本机命名会话：\`${key}\`（${s.agent || 'agent'}）。如要把它挂为 ${roomLabel} 的独立线程请点击下方按钮；如果是临时帮手，忽略即可，不会改动房间或会话。`,
+      fallbackText: `检测到新的运行中本机命名会话 ${key}（${s.agent || 'agent'}），可一键挂载为 ${roomLabel} 独立线程或忽略。`,
+      actions: [
+        {
+          actionId: `open_session_direct:${key}`,
+          label: `挂载 ${key} 为独立线程`,
+          style: 'primary',
+          description: '在房间里为该会话新建专属线程并归位空间',
+        },
+        {
+          actionId: 'open_session_cancel',
+          label: '忽略（临时帮手）',
+          style: 'secondary',
+          description: '保持房间干净，不创建新线程',
+        },
+      ],
+    };
+  }
+
+  return {
+    question: `本轮新检测到 ${list.length} 个运行中的本机命名会话。如需将其中一个挂为 ${roomLabel} 的独立线程请选择后提交；不操作则保持房间干净。`,
+    fallbackText: `检测到 ${list.length} 个新的运行中本机命名会话（${list.map((s) => s.name || s.address).join('、')}），可选择挂载为独立线程或忽略。`,
+    fieldId: 'open_session_target',
+    fieldLabel: '选择要挂载的本机命名会话',
+    options: list.slice(0, 15).map((s) => {
+      const key = s.name || s.address;
+      const desc = [s.agent || 'agent', s.where || '', `状态: ${s.status || 'live'}`].filter(Boolean).join(' · ');
+      return { label: key, value: key, description: desc };
+    }),
+    actions: [
+      {
+        actionId: 'open_session_confirm',
+        label: '挂载所选会话为独立线程',
+        style: 'primary',
+      },
+      {
+        actionId: 'open_session_cancel',
+        label: '忽略（临时帮手）',
+        style: 'secondary',
+      },
+    ],
+  };
+}
+
 async function openOrReuseSessionThread({ targetArg, customTitle, config, project, hc, parsed, threadsClient }) {
   if (!parsed?.roomId) {
     return '未识别到当前房间 ID，无法创建会话线程。';
@@ -599,13 +773,25 @@ async function openOrReuseSessionThread({ targetArg, customTitle, config, projec
     description: `Session thread for ${canonicalTarget}`,
   });
 
+  const herdrSpaceId = String(project?.herdrSpaceId || '').trim();
+  const needsHerdrPlacement = Boolean(herdrSpaceId && !info.labels?.['herdr.space']);
+  const herdrTabId = needsHerdrPlacement ? makeHerdrTabId() : '';
+
   if (typeof hc.setLabels === 'function') {
     await hc
       .setLabels(canonicalTarget, {
         kylon_room: parsed.roomId,
         kylon_thread: created.threadRootId,
+        ...(needsHerdrPlacement ? { 'herdr.space': herdrSpaceId, 'herdr.tab': herdrTabId } : {}),
       })
       .catch(() => {});
+  }
+
+  if (needsHerdrPlacement && herdrTabId && config?.herdrAppBin !== false) {
+    await bestEffortRenameHerdrTab(herdrTabId, canonicalTarget, {
+      herdrAppBin: config?.herdrAppBin,
+      delayMs: 300,
+    }).catch(() => false);
   }
 
   const link = formatThreadLink({
@@ -618,11 +804,11 @@ async function openOrReuseSessionThread({ targetArg, customTitle, config, projec
 }
 
 /**
- * Intercept native Kylon UI card submissions from the Project Lobby attach card
- * (`open_session_target="..."` or direct single-session attach button).
+ * Intercept native Kylon UI card submissions from both the Project Lobby attach card and
+ * in-thread 1-tap quick-mount cards (`open_session_target="..."` or direct single-session attach button).
  */
 export async function handleLobbyCardInteraction(userText, { config, project, hc, parsed, threadsClient }) {
-  if (!project || parsed?.threadRootId) return null;
+  if (!project) return null;
   const raw = String(userText || '');
   const interactionMatch = raw.match(/Interaction:[\s\S]*/i);
   if (!interactionMatch) return null;
@@ -637,8 +823,8 @@ export async function handleLobbyCardInteraction(userText, { config, project, hc
     return null;
   }
 
-  if (/clicked\s+"?[^"\n]*暂不挂载|open_session_cancel/i.test(interactionText)) {
-    return '已取消挂载，保持现状。';
+  if (/clicked\s+"?[^"\n]*(?:暂不挂载|忽略（临时帮手）)|open_session_cancel/i.test(interactionText)) {
+    return '已忽略，保持房间原样。';
   }
 
   const radioMatch = interactionText.match(/open_session_target\s*=\s*"([^"]+)"/);
@@ -667,8 +853,9 @@ export async function handleLobbyCardInteraction(userText, { config, project, hc
     });
   }
 
-  // Fallback for single-button click text: `User clicked "挂载 <name>（...） 并开新 Thread"`
-  const labelBtnMatch = interactionText.match(/clicked\s+"挂载\s+([^\s（(]+).*?并开新\s*Thread"/);
+  // Fallback for single-button click text:
+  // `User clicked "挂载 <name>（...） 并开新 Thread"` or `User clicked "挂载 <name> 为独立线程"`
+  const labelBtnMatch = interactionText.match(/clicked\s+"挂载\s+([^\s（(]+).*?(?:并开新\s*Thread|为独立线程)"/);
   if (labelBtnMatch?.[1]) {
     return openOrReuseSessionThread({
       targetArg: labelBtnMatch[1].trim(),
@@ -3206,6 +3393,7 @@ export async function forwardToChief({
       ? afterPrev.queue
       : [{ prompt: cleanPrompt, rawText: rawTrimmed, ctx: parsed }];
 
+    const collectedExtraCards = [];
     for (let idx = 0; idx < itemsToRun.length; idx++) {
       const item = itemsToRun[idx];
       const remainingQueue = itemsToRun.slice(idx + 1);
@@ -3236,6 +3424,9 @@ export async function forwardToChief({
           stopReason: 'end_turn',
         };
       }
+      if (Array.isArray(runResult.extraCards) && runResult.extraCards.length > 0) {
+        collectedExtraCards.push(...runResult.extraCards);
+      }
       collectedReplies.push({
         label: idx === itemsToRun.length - 1 ? '本条回复' : `排队第 ${idx + 1} 条`,
         text: runResult.text,
@@ -3248,7 +3439,11 @@ export async function forwardToChief({
         ? collectedReplies[0].text
         : collectedReplies.map((r) => `【${r.label}】\n${r.text}`).join('\n\n');
 
-    return { text: combined, stopReason: 'end_turn' };
+    return {
+      text: combined,
+      ...(collectedExtraCards.length > 0 ? { extraCards: collectedExtraCards } : {}),
+      stopReason: 'end_turn',
+    };
   } else if (saved.inFlight) {
     // Edge case: Chief finished Msg 1 right between Turn 1 cancel and Turn 2 start!
     const doneSnap = await hc.read(route.target, config.readHistoryLines);
@@ -3311,7 +3506,13 @@ export async function forwardToChief({
       ? collectedReplies[0].text
       : collectedReplies.map((r) => `【${r.label}】\n${r.text}`).join('\n\n');
 
-  return { text: combined, stopReason: 'end_turn' };
+  return {
+    text: combined,
+    ...(Array.isArray(runResult.extraCards) && runResult.extraCards.length > 0
+      ? { extraCards: runResult.extraCards }
+      : {}),
+    stopReason: 'end_turn',
+  };
 }
 
 async function executeSingleTurn({
@@ -3358,6 +3559,26 @@ async function executeSingleTurn({
   const beforeInfo = await hc.get(route.target);
   const beforeSnap = await hc.read(route.target, config.readHistoryLines);
   const beforeText = beforeSnap.text || '';
+  const turnProject = resolveProject(config, ctx) || resolveProjectByCwd(config, beforeInfo?.cwd || '');
+  const promptMountEnabled = isPromptAttachEnabled(turnProject);
+  const beforeSessionKeys = promptMountEnabled
+    ? await snapshotProjectTopLevelSessions({ hc, project: turnProject })
+    : new Set();
+  const buildTurnMountCards = async () => {
+    if (!promptMountEnabled) return [];
+    const newlySpawned = await findNewUnboundTopLevelSessions({
+      hc,
+      project: turnProject,
+      config,
+      knownKeys: beforeSessionKeys,
+      excludeTargets: new Set([route.target, beforeInfo?.address].filter(Boolean)),
+      markPrompted: true,
+    }).catch(() => []);
+    const spec = buildQuickMountCardSpec(newlySpawned, {
+      roomName: turnProject?.roomName || ctx?.roomName || '',
+    });
+    return spec ? [spec] : [];
+  };
   const beforeStatusMsg = beforeInfo.status?.msg || '';
 
   await watermarkStore
@@ -3478,9 +3699,11 @@ async function executeSingleTurn({
       await spawnWatcher(watchTicket).catch(() => {});
     }
     await feedback?.markDone(workingCtx);
+    const extraCards = await buildTurnMountCards();
     return {
       cancelled: false,
       text: outcome.settledReply,
+      ...(extraCards.length > 0 ? { extraCards } : {}),
     };
   }
 
@@ -3545,9 +3768,11 @@ async function executeSingleTurn({
     .catch(() => {});
 
   await feedback?.markDone(workingCtx);
+  const extraCards = await buildTurnMountCards();
 
   return {
     cancelled: false,
     text: reply || `\`${route.target}\` 已完成处理（turn ${outcome.latestInfo?.turn ?? '?'}），可发 \`!screen\` 查看完整终端输出。`,
+    ...(extraCards.length > 0 ? { extraCards } : {}),
   };
 }

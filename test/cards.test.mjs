@@ -15,12 +15,16 @@ import {
   parseHandoverCardInteraction,
   parseThreadMenuCardInteraction,
   renderProjectLobby,
+  forwardToChief,
+  handleLobbyCardInteraction,
+  buildQuickMountCardSpec,
 } from '../src/router.mjs';
 import { compileKylonCard } from '../src/ui-cards.mjs';
 import { createAcpServer } from '../src/acp-server.mjs';
 import { loadConfig, resolveRoute } from '../src/config.mjs';
 import { createWatchStore } from '../src/watch-store.mjs';
-import { processWatchTicket, splitNotifyChunks } from '../bin/herdr-watchd.mjs';
+import { createWatermarkStore } from '../src/watermark-store.mjs';
+import { processWatchTicket, scanBoundSessionsForAsyncWakeups, splitNotifyChunks } from '../bin/herdr-watchd.mjs';
 import { stripTrailingChrome, extractNewReply } from '../src/reply-extractor.mjs';
 
 function collectAllFieldIds(compiled) {
@@ -997,4 +1001,204 @@ test('stripTrailingChrome removes queued incoming <hc> messages bar, wrapped tas
     extracted,
     '当前主线进度正常，所有检查已通过。\n▸ 这一行是正文里的正常箭头列表，必须保留。'
   );
+});
+
+test('zero-skill quick-mount card: detects newly spawned top-level sessions on live & async turns, mounts from inside thread with Herdr space placement, and ignores child sessions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-quick-mount-'));
+  try {
+    const configPath = join(dir, 'routes.json');
+    const config = {
+      configPath,
+      hcBin: 'hc',
+      herdrAppBin: false,
+      readHistoryLines: 100,
+      waitChunkSeconds: 5,
+      maxWaitRounds: 1,
+      earlyReplyCheckSeconds: 0,
+      projects: [
+        {
+          roomId: 'room_proj',
+          roomName: 'demo-coding',
+          repoPath: '/tmp/demo-repo',
+          herdrSpaceId: 'space_demo_1',
+          autoAttachNamedSessions: false,
+          promptAttachNewSessions: true,
+        },
+      ],
+      routes: [
+        {
+          id: 'demo-chief-main',
+          match: { roomId: 'room_proj', roomName: 'demo-coding', threadRootId: 'thr_main' },
+          target: 'chief-main',
+          title: 'chief-main — demo-coding',
+          mode: 'reply',
+        },
+      ],
+    };
+    await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+
+    const labelsByTarget = new Map();
+    let spawnedNewSession = false;
+    const makeFakeHc = () => ({
+      async list() {
+        const base = [
+          { address: 't1', name: 'chief-main', agent: 'antigravity', cwd: '/tmp/demo-repo', state: 'live', status: 'done' },
+          { address: 't2', name: 'child-worker', agent: 'claude-code', cwd: '/tmp/demo-repo', state: 'live', status: 'working', parent: 't1' },
+        ];
+        if (spawnedNewSession) {
+          base.push({ address: 't3', name: 'perf-chief', agent: 'antigravity', cwd: '/tmp/demo-repo', state: 'live', status: 'working' });
+        }
+        return base;
+      },
+      async get(target) {
+        if (target === 'chief-main' || target === 't1') {
+          return { address: 't1', name: 'chief-main', cwd: '/tmp/demo-repo', state: 'live', parent: null, turn: 2, status: { app: 'antigravity', state: 'done', msg: '' }, labels: {} };
+        }
+        if (target === 'child-worker' || target === 't2') {
+          return { address: 't2', name: 'child-worker', cwd: '/tmp/demo-repo', state: 'live', parent: 't1', turn: 0, status: { app: 'claude-code', state: 'working' }, labels: {} };
+        }
+        if (target === 'perf-chief' || target === 't3') {
+          return {
+            address: 't3',
+            name: 'perf-chief',
+            cwd: '/tmp/demo-repo',
+            state: 'live',
+            parent: null,
+            turn: 0,
+            status: { app: 'antigravity', state: 'working' },
+            labels: labelsByTarget.get('perf-chief') || {},
+          };
+        }
+        throw new Error(`not found: ${target}`);
+      },
+      async read() {
+        return { text: spawnedNewSession ? '> 起一个性能 Chief\n已拉起 perf-chief 负责性能架构。' : '' };
+      },
+      async send() {
+        spawnedNewSession = true;
+        return { wait: { ended: true, reason: 'done' } };
+      },
+      async setLabels(target, labels) {
+        labelsByTarget.set(target, { ...(labelsByTarget.get(target) || {}), ...labels });
+      },
+    });
+
+    const hc = makeFakeHc();
+    const watchStore = createWatchStore(join(dir, 'watches'));
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    const liveRes = await forwardToChief({
+      userText: '起一个性能 Chief',
+      parsed: { workspaceId: 'ws_demo', roomId: 'room_proj', roomName: 'demo-coding', threadRootId: 'thr_main', authorId: 'user_owner' },
+      route: config.routes[0],
+      config,
+      hc,
+      feedback: null,
+      watchStore,
+      watermarkStore,
+    });
+
+    assert.match(liveRes.text, /已拉起 perf-chief/);
+    assert.equal(liveRes.extraCards?.length, 1);
+    const compiled = compileKylonCard(liveRes.extraCards[0]);
+    assert.equal(compiled.actions.length, 2);
+    assert.equal(compiled.actions[0].actionId, 'open_session_direct:perf-chief');
+    assert.equal(compiled.actions[1].actionId, 'open_session_cancel');
+    assert.equal(labelsByTarget.get('perf-chief')?.kylon_mount_prompted, '1');
+
+    // Clicking "忽略（临时帮手）" inside the thread keeps the room clean
+    const cancelMsg = await handleLobbyCardInteraction(
+      'Interaction: User clicked "忽略（临时帮手）"',
+      { config, project: config.projects[0], hc, parsed: { workspaceId: 'ws_demo', roomId: 'room_proj', threadRootId: 'thr_main' }, threadsClient: null }
+    );
+    assert.match(cancelMsg, /已忽略/);
+
+    // Clicking "挂载 perf-chief 为独立线程" INSIDE the Chief's thread creates the new thread AND places it into Herdr Space!
+    const createdThreads = [];
+    const mountMsg = await handleLobbyCardInteraction(
+      'Interaction: User clicked "挂载 perf-chief 为独立线程"',
+      {
+        config,
+        project: config.projects[0],
+        hc,
+        parsed: { workspaceId: 'ws_demo', roomId: 'room_proj', roomName: 'demo-coding', threadRootId: 'thr_main', authorId: 'user_owner' },
+        threadsClient: {
+          async createSessionThread(opts) {
+            createdThreads.push(opts);
+            return { threadRootId: 'thr_perf_new', title: opts.title };
+          },
+        },
+      }
+    );
+    assert.match(mountMsg, /已为会话 `perf-chief` 创建专属线程/);
+    assert.equal(createdThreads.length, 1);
+    assert.equal(labelsByTarget.get('perf-chief')?.kylon_thread, 'thr_perf_new');
+    assert.equal(labelsByTarget.get('perf-chief')?.['herdr.space'], 'space_demo_1');
+    assert.ok(labelsByTarget.get('perf-chief')?.['herdr.tab']);
+
+    // Async path (`herdr-watchd`): attaches 1-tap mount card via richDeliverer ONCE for a new unbound top-level session
+    const asyncRich = [];
+    const seen = new Set(['t1', 't2', 't3']);
+    const wmStore2 = createWatermarkStore(join(dir, 'watermarks2'));
+    await wmStore2.markDelivered('chief-main', { turn: 2, statusMs: 1000, deliveredReply: 'old reply' });
+    let asyncNewLive = true;
+    const asyncLabels = new Map();
+    const asyncHcFactory = () => ({
+      async list() {
+        return [
+          { address: 't1', name: 'chief-main', agent: 'antigravity', cwd: '/tmp/demo-repo', state: 'live', status: 'done' },
+          ...(asyncNewLive
+            ? [{ address: 't4', name: 'ux-chief', agent: 'claude-code', cwd: '/tmp/demo-repo', state: 'live', status: 'working' }]
+            : []),
+        ];
+      },
+      async get(target) {
+        if (target === 'chief-main') {
+          return { address: 't1', name: 'chief-main', cwd: '/tmp/demo-repo', state: 'live', parent: null, turn: 3, status_ms: 2000, status: { app: 'antigravity', state: 'done' } };
+        }
+        if (target === 'ux-chief') {
+          return { address: 't4', name: 'ux-chief', cwd: '/tmp/demo-repo', state: 'live', parent: null, turn: 0, status: { app: 'claude-code', state: 'working' }, labels: asyncLabels.get('ux-chief') || {} };
+        }
+        throw new Error('missing');
+      },
+      async read() {
+        return { text: '> 异步安排\n已顺手拉起 ux-chief 调研交互方案。' };
+      },
+      async setLabels(target, labels) {
+        asyncLabels.set(target, { ...(asyncLabels.get(target) || {}), ...labels });
+      },
+    });
+
+    const asyncResults = await scanBoundSessionsForAsyncWakeups({
+      config,
+      watermarkStore: wmStore2,
+      asyncStabilityMap: new Map(),
+      seenTerminalAddresses: seen,
+      hcClientFactory: asyncHcFactory,
+      notifyRunner: async () => { throw new Error('expected richDeliverer for mount card'); },
+      richDeliverer: async (payload) => {
+        asyncRich.push(payload);
+        return { delivered: true, eventId: 'evt_mount_1' };
+      },
+      logger: () => {},
+    });
+    assert.equal(asyncResults.length, 1);
+    assert.equal(asyncResults[0].hasCard, true);
+    assert.equal(asyncRich.length, 1);
+    assert.equal(asyncRich[0].cardSpecs.length, 1);
+    assert.equal(asyncRich[0].cardSpecs[0].actions[0].actionId, 'open_session_direct:ux-chief');
+    assert.equal(seen.has('t4'), true);
+
+    // Multi-session card compiles with unique fieldId
+    const multiSpec = buildQuickMountCardSpec(
+      [
+        { name: 'alpha-chief', agent: 'agy', status: 'working' },
+        { name: 'beta-chief', agent: 'claude-code', status: 'done' },
+      ],
+      { roomName: 'demo-coding' }
+    );
+    const multiCompiled = compileKylonCard(multiSpec);
+    assert.deepEqual(collectAllFieldIds(multiCompiled), ['open_session_target']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
