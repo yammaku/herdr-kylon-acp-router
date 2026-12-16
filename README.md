@@ -13,16 +13,18 @@ Each layer solves a problem the others don't:
 ### 1. Why `herdr-core` instead of a single official client (Claude Code / Antigravity / Codex)?
 Serious engineering workflows increasingly need **multi-model, multi-harness collaboration** — for example, Antigravity (Gemini) doing deep architecture planning, Claude Code implementing across worktrees, and Codex reviewing or verifying, all able to stay alive persistently and message each other (`hc send`) across machines. Single-vendor official apps trap you inside one provider's silo. `herdr-core` is an open, lightweight **harness of harnesses** that runs all of them side by side in one persistent runtime.
 
-### 2. Why Kylon on top of `herdr-core` instead of using Herdr's terminal UI directly?
-Herdr's own client is a **terminal** — great at your desk, frustrating on a phone:
-- **Permission prompts**: In a terminal, when an agent pauses on a confirmation prompt, you have to zoom in on a tiny screen and type `1` / `y` / arrow keys. In Kylon, the router detects the blocked prompt and pops up a **1-tap Approve / Deny card** on your phone.
-- **Rich artifacts & media**: Terminals can't render an interactive HTML report, preview UI screenshots inline, or share recorded demo videos cleanly. In Kylon, any local session can emit `KYLON_HTML`, `KYLON_ATTACH`, or `KYLON_CARD` and Kylon renders them **natively inside the thread**.
-- **Clean Markdown, not terminal scrollback**: Instead of scraping 200-column TUI box tables or terminal chrome, the router reads **native JSONL transcripts directly** for Antigravity, Claude Code (filtering mid-tool narrations), and Codex (`final_answer`).
+### 2. Why Kylon on top of `herdr-core` instead of using a terminal UI directly?
+Raw terminal UIs are an outdated interface for directing AI agents — **not just on a phone, but on desktop too**:
+- **No modern input or rich interaction**: Terminals lack native voice input, force clunky `1` / `y` / arrow-key typing for permission prompts and structured choices, and make links awkward to click. In Kylon, you can dictate tasks by voice, tap **Approve / Deny** on a native card, and click straight into links or threads on both desktop and mobile.
+- **No rich artifacts or inline media**: Terminals can't render interactive HTML reports, preview UI screenshots inline, or play back recorded demo videos. In Kylon, any local session can emit `KYLON_HTML`, `KYLON_ATTACH`, or `KYLON_CARD` and Kylon renders them **natively inside the thread**.
+- **Clean Markdown threads, not terminal scrollback**: Instead of squinting through 200-column TUI box tables and terminal chrome, the router reads **native JSONL transcripts directly** for Antigravity, Claude Code (filtering mid-tool narrations), and Codex (`final_answer`).
 
 ### 3. Why Kylon + `herdr-core` instead of coding-only orchestrators (like Orca or T3 Code)?
-Coding-only tools are built for **coding harnesses talking to other coding harnesses** inside a developer-only bubble. If you already run your operations, product work, and team inside **Kylon**, bringing your local coding harnesses natively into Kylon unlocks a much bigger loop:
-- **Everyone and every agent in one workspace**: Bring your **human teammates** (co-founders, designers, PMs) and your **non-coding Kylon agents** (ops, research, customer support, content) into the same workspace as your local coding Chiefs — sharing files, threads, and decisions without copy-pasting between tools.
-- **A Kylon Assistant Agent managing your coding setup**: You can keep a regular Kylon workspace agent right alongside your coding sessions (e.g. in `#coding-ops`) to **install, debug, organize sessions, spin up new project rooms, or upgrade this router itself** — turning your remote coding setup into a self-maintaining system.
+Many people underestimate how powerful Kylon's underlying platform already is as a coding cockpit — its threads, native interactive cards, voice input, file/artifact previews, and desktop + mobile experience hold their own against dedicated coding wrappers like Orca or T3 Code.
+
+More importantly, coding-only tools are built for **coding harnesses talking to other coding harnesses** inside an isolated developer silo. Putting your `herdr-core` coding fleet natively inside **Kylon moves coding into a completely different universe**, where everything in the Kylon ecosystem becomes composable with your engineering work:
+- **Everyone and every agent in one workspace**: Bring your **human teammates** (co-founders, designers, PMs) and your **non-coding Kylon agents** (ops, research, customer support, content) into the same workspace as your local coding Chiefs — sharing files, threads, Automations, custom Apps, and decisions without copy-pasting between tools.
+- **A Kylon Assistant Agent managing your coding setup**: Keep a regular Kylon workspace agent right alongside your coding sessions (e.g. in `#coding-ops`) to **install, debug, organize sessions, spin up new project rooms, or upgrade this router itself** — turning your entire multi-agent setup into a self-maintaining system.
 
 ### 4. Why a zero-LLM router instead of linking Claude Code / Codex / Antigravity directly as standard Kylon External Agents?
 
