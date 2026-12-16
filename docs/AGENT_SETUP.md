@@ -1,6 +1,12 @@
 # Agent-Assisted Setup Guide (`herdr-kylon-acp-router`)
 
-This runbook is written for a local coding agent (**Claude Code**, **Antigravity (`agy`)**, **Codex**, or similar) running on the user's machine. Follow the phases in order; pause and ask the human **only** for browser authentication or Kylon web-UI steps you cannot perform locally.
+This runbook is written for **either**:
+- An **existing local Kylon External Agent** running inside a private ops room (e.g. `#coding-ops`) on the user's Mac/Linux machine — the smoothest path, since you can also inspect or create Kylon rooms via `kylon workspace` commands; **or**
+- A **standalone local coding CLI** (**Claude Code**, **Antigravity (`agy`)**, **Codex**) running in a terminal on that machine.
+
+Follow the phases in order; pause and ask the human **only** for browser authentication or Kylon web-UI steps you cannot perform locally (such as generating the one-time Custom ACP External Agent link URL).
+
+> **Context for the user (why we set it up this way):** Instead of linking coding CLIs directly as standard Kylon agents (which injects Kylon's full workspace prompt into every coding session and locks each room to a single CLI), this zero-LLM router keeps local `herdr-core` sessions 100% pure while surfacing them natively in Kylon with threads, mobile cards, attachments, and in-thread cross-model `!switch`.
 
 ## Ground Rules
 
