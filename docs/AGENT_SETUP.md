@@ -48,16 +48,27 @@ Only install what Phase 0 reported as missing:
 
 ---
 
-## Phase 2 — Gather 3 Setup Facts
+## Phase 2 — Plan the Kylon Room Layout & Gather 3 Facts
 
-You need three values from the user (discover automatically via `kylon` CLI where possible, then confirm):
+Explain the workspace layout briefly to the user so they know what is being created:
+- **1 local Git repo = 1 Private Kylon Room** (e.g. `my-app-coding` → `/Users/<you>/code/my-app`). Private is strongly recommended since sessions run shell commands on this machine.
+- **1 shared External Agent (`Coding Chief`) serves all project rooms** — link this router once, invite `Coding Chief` into each project room, and set it as the room's default agent.
+- **Room main timeline = Project Lobby** (`!new` / `!sessions`); **each Thread = 1 live `hc` session** inside that repo.
+
+Discover these values automatically via `kylon` CLI where possible, then confirm with the user:
 
 1. **`userId`** (`allowedUserIds` allowlist, e.g. `user_xxx`):
    - Check `kylon status` or `kylon workspace member list --scope-workspace <workspaceId>`.
-2. **`roomId` and `roomName`** (the Kylon project coding room where the user wants their Chief lobby & threads):
-   - Check `kylon workspace room list --scope-workspace <workspaceId>`, or ask the user to create a room (e.g. `my-project-coding`) and share its URL (`/workspaces/<wsId>/rooms/<roomId>`).
+2. **`roomId` and `roomName`** (the private Kylon project coding room):
+   - Check `kylon workspace room list --scope-workspace <workspaceId>`.
+   - If the user doesn't have a coding room for this repo yet, either ask them to create a private room (e.g. `<repo>-coding`) in Kylon, or (with their permission) create it directly using `kylon workspace room create`.
 3. **`repoPath`** (absolute path to the local Git repository on this machine, e.g. `/Users/<you>/code/my-app`).
-4. *(Optional)* **`herdrSpaceId`**: If the user uses the Herdr Desktop/Mobile app (`herdr-app`) and wants `!new` / `!switch` / mounted sessions placed into a specific Space automatically, check `herdr-app do space.list` (if available) or leave empty `""`.
+4. *(Optional)* **`herdrSpaceId`**: If the user uses the Herdr Desktop/Mobile app (`herdr-app`) and wants `!new` / `!switch` / mounted sessions placed into a matching Space automatically (1 Kylon Room ↔ 1 Herdr Space), check `herdr-app do space.list` (if available) or leave empty `""`.
+
+> **Onboarding a 2nd or 3rd repo later:** Do NOT re-run `init` or `kylon agent link`. Have the user add the existing `Coding Chief` agent to the new private room (as default agent), then run:
+> ```bash
+> npm run add-project -- --room-id "<ROOM_ID>" --room-name "<ROOM_NAME>" --repo "<ABS_REPO_PATH>"
+> ```
 
 ---
 

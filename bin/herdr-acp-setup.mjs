@@ -656,13 +656,51 @@ export async function runInit(
   };
 }
 
+export async function runAddProject(opts = {}) {
+  const routesPath = opts.routesPath || DEFAULT_ROUTES_PATH;
+  if (!opts.roomId || !opts.repoPath) {
+    throw new Error('add-project requires --room-id <id> and --repo <absPath>');
+  }
+  const raw = await readFile(routesPath, 'utf8');
+  const cfg = JSON.parse(raw);
+  if (!Array.isArray(cfg.projects)) cfg.projects = [];
+
+  const roomName = opts.roomName || opts.roomId;
+  const normalizedPreset = ['agy', 'claude', 'codex'].includes(opts.defaultPreset)
+    ? opts.defaultPreset
+    : cfg.projects[0]?.defaultPreset || 'agy';
+
+  const entry = {
+    roomId: opts.roomId,
+    roomName,
+    repoPath: opts.repoPath,
+    defaultPreset: normalizedPreset,
+    herdrSpaceId: opts.herdrSpaceId || '',
+    autoAttachNamedSessions: false,
+    promptAttachNewSessions: true,
+    description: `${roomName} coding lobby`,
+  };
+
+  const existingIdx = cfg.projects.findIndex((p) => p?.roomId === opts.roomId);
+  const action = existingIdx >= 0 ? 'updated' : 'added';
+  if (existingIdx >= 0) {
+    cfg.projects[existingIdx] = { ...cfg.projects[existingIdx], ...entry };
+  } else {
+    cfg.projects.push(entry);
+  }
+
+  await writeFile(routesPath, JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  return { ok: true, action, project: entry, totalProjects: cfg.projects.length, routesPath };
+}
+
 function usageText() {
   return [
     'Usage:',
     '  herdr-acp-setup doctor [--json] [--routes <path>] [--webhooks <path>]',
     '  herdr-acp-setup init [options]',
+    '  herdr-acp-setup add-project --room-id <id> --room-name <name> --repo <path> [--preset agy|claude|codex] [--herdr-space <id>]',
     '',
-    'Init options (non-interactive or interactive):',
+    'Init / add-project options:',
     '  --user-id <id>         Your Kylon user_id (allowedUserIds allowlist)',
     '  --room-id <id>         Target Kylon project room ID',
     '  --room-name <name>     Target Kylon project room name',
@@ -719,6 +757,19 @@ async function main() {
     console.log('  1. Verify setup:  npm run doctor');
     console.log(`  2. Link to Kylon: ${res.linkCommand}`);
     console.log('  3. Open your Kylon project room and send `!sessions` or `!new`.');
+    return;
+  }
+
+  if (opts.subcommand === 'add-project') {
+    const res = await runAddProject(opts);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      `${res.action === 'added' ? 'Added' : 'Updated'} project "${res.project.roomName}" (${res.project.roomId}) -> ${res.project.repoPath} in ${res.routesPath}`
+    );
+    console.log('Invite your existing Coding Chief agent to that room (and set it as room default), then send `!new`.');
     return;
   }
 

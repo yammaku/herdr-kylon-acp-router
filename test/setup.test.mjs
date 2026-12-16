@@ -8,6 +8,7 @@ import {
   buildRoutesConfig,
   buildLaunchdPlist,
   runInit,
+  runAddProject,
   runDoctor,
   renderDoctorReport,
 } from '../bin/herdr-acp-setup.mjs';
@@ -166,6 +167,34 @@ test('herdr-acp-setup: runInit writes routes.json safely (no overwrite without -
     // Confirm real routes.json in repo wasn't touched
     const st = await stat(routesPath);
     assert.ok(st.isFile());
+
+    // 5. add-project cleanly appends a 2nd project room and updates an existing one in place
+    const repoDir2 = join(dir, 'second-repo');
+    await mkdir(repoDir2, { recursive: true });
+    await writeFile(routesPath, JSON.stringify(written, null, 2) + '\n', 'utf8');
+    const addRes = await runAddProject({
+      routesPath,
+      roomId: 'room_demo_2',
+      roomName: 'api-coding',
+      repoPath: repoDir2,
+      defaultPreset: 'claude',
+    });
+    assert.equal(addRes.action, 'added');
+    assert.equal(addRes.totalProjects, 2);
+
+    const updRes = await runAddProject({
+      routesPath,
+      roomId: 'room_demo_2',
+      roomName: 'api-coding',
+      repoPath: repoDir2,
+      defaultPreset: 'codex',
+      herdrSpaceId: 'space_api',
+    });
+    assert.equal(updRes.action, 'updated');
+    assert.equal(updRes.totalProjects, 2);
+    const afterAdd = JSON.parse(await readFile(routesPath, 'utf8'));
+    assert.equal(afterAdd.projects[1].defaultPreset, 'codex');
+    assert.equal(afterAdd.projects[1].herdrSpaceId, 'space_api');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

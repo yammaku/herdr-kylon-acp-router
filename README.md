@@ -14,6 +14,34 @@ flowchart LR
     H -.-> W
 ```
 
+## How to Organize Kylon Rooms & Projects
+
+Before installing, here is the workspace layout this router is designed around:
+
+```text
+Your Kylon Workspace
+├── #my-app-coding  (Private Room · Default Agent: Coding Chief)
+│   ├── Main timeline      ──► Project Lobby (session directory + one-tap "New Chief" / mount card)
+│   ├── Thread: chief-api  ──► Live Claude Code session in /Users/you/code/my-app
+│   └── Thread: chief-ui   ──► Live Antigravity session in /Users/you/code/my-app
+│
+├── #another-repo-coding  (Private Room · Same Coding Chief agent)
+│   ├── Main timeline      ──► Project Lobby for /Users/you/code/another-repo
+│   └── Thread: chief-1    ──► Live Codex session in /Users/you/code/another-repo
+│
+└── #coding-ops  (Optional Private Room · Your Kylon AI agent + Coding Chief)
+    └── Ask an AI teammate on the same machine to maintain this router or onboard new repos
+```
+
+Four rules make the whole system effortless:
+
+1. **1 local Git repo = 1 Private Kylon Room**: Create a dedicated **private** room per project (e.g. `my-app-coding`). Keep it private because sessions run local shell commands in your repo.
+2. **1 `Coding Chief` External Agent serves all your project rooms**: You only link `herdr-kylon-acp-router` **once**. Add that same agent to every project room and set it as the room's **default agent** so you never need to type `@Coding Chief`.
+3. **Main timeline = Lobby; each Thread = 1 live `hc` session**: Sending `!new` (or any message) in a project room's main timeline opens the Lobby / "New Chief" card; tapping a model spins up a local `hc` session in that repo and opens a dedicated 1:1 thread for it. If you also use the optional Herdr app, **1 Kylon Room maps 1-to-1 to 1 Herdr Space**, and **1 Thread maps to 1 named Tab**.
+4. **Adding a 2nd or 3rd repo takes 10 seconds**: Create a new private room, invite the same `Coding Chief` agent (set as room default), and run `npm run add-project` — no extra router process or second `kylon agent link`.
+
+---
+
 ## Why This Exists
 
 - **Zero extra LLM tokens in the bridge**: Pure Node.js ACP v1 server (`bin/herdr-acp-router.mjs`) with zero npm runtime dependencies. Every control command (`!new`, `!menu`, `!switch`, `!handover`, `!sessions`) executes deterministically in milliseconds.
@@ -59,19 +87,27 @@ Setup is split into two tiers. **Start with Tier 1 (~2 minutes)** — you get fu
 
 ### Tier 1 — Core Bridge (~2 minutes)
 
+#### Step 1 — Set up your Kylon Room & External Agent (in the Kylon app)
+
+1. **Create a Private Room for your project** (for example, `my-app-coding`), and note its Room ID from the URL (`/workspaces/<workspaceId>/rooms/<roomId>`).
+2. **Create one Custom (ACP) External Agent**: go to **Agents → Add External Agent → Custom (ACP)**, name it `Coding Chief`, and copy its **one-time Link URL** (keep it handy for Step 4).
+3. **Add `Coding Chief` to `my-app-coding`** and set it as the room's **default agent** so you can send `!new`, `!sessions`, and thread messages without `@mentioning` it.
+
+#### Step 2 — Clone and configure locally
+
 1. **Clone the repository**:
    ```bash
    git clone https://github.com/yammaku/herdr-kylon-acp-router.git
    cd herdr-kylon-acp-router
    ```
 
-2. **Run the setup wizard** (auto-detects `hc`, `kylon`, `agy`, `claude`, `codex`, and writes gitignored `config/routes.json`):
+2. **Run the setup wizard** (auto-detects `hc`, `kylon`, `agy`, `claude`, `codex`, and writes gitignored `config/routes.json` binding `my-app-coding` to your local Git repo):
    ```bash
    npm run init
    ```
    Need to find your Kylon IDs?
    - **Your Kylon user ID (`user_xxx`)**: run `kylon status` (or `kylon workspace member list --scope-workspace <workspaceId>`).
-   - **Your Project Room ID**: open your coding room in Kylon and copy the segment after `/rooms/` in the URL, or run `kylon workspace room list --scope-workspace <workspaceId>`.
+   - **Your Project Room ID**: copy the segment after `/rooms/` in the Kylon room URL, or run `kylon workspace room list --scope-workspace <workspaceId>`.
    - Prefer non-interactive setup? Run `node bin/herdr-acp-setup.mjs --help` for all CLI flags.
 
 3. **Run the built-in doctor** to verify every Tier 1 check is green:
@@ -79,16 +115,27 @@ Setup is split into two tiers. **Start with Tier 1 (~2 minutes)** — you get fu
    npm run doctor
    ```
 
-4. **Create and link your Kylon External Agent**:
-   - In Kylon, open **Agents → Add External Agent → Custom (ACP)**, name it (e.g. `Coding Chief`), add it to your project room (setting it as the room's default agent is recommended), and copy the **one-time Link URL**.
-   - Link the router (use the exact command printed by `npm run init`):
-     ```bash
-     kylon agent link --url "<YOUR_KYLON_AGENT_LINK_URL>" -- "$(command -v node)" "$(pwd)/bin/herdr-acp-router.mjs"
-     ```
+4. **Link the router to your `Coding Chief` External Agent** (paste the one-time Link URL from Step 1):
+   ```bash
+   kylon agent link --url "<YOUR_KYLON_AGENT_LINK_URL>" -- "$(command -v node)" "$(pwd)/bin/herdr-acp-router.mjs"
+   ```
 
-5. **Try it in Kylon**:
-   - Open your project room's main timeline and send `!sessions` or `!new`.
-   - Pick a platform button (**Antigravity / Claude Code / Codex**), confirm model/effort/permission/name, then open the newly created thread and send your first task.
+5. **Launch your first Chief in Kylon**:
+   - Open `my-app-coding` (main timeline) and send `!new` (or `!sessions`).
+   - Tap a platform button (**Antigravity / Claude Code / Codex**), pick model/effort/permission/name, then tap into the newly created thread and send your first task.
+
+#### Adding a 2nd or 3rd Project Repo Later
+
+You do **not** need another router instance or another `kylon agent link`. Just create another private room (e.g. `api-coding`), invite the same `Coding Chief` agent as default, and register the mapping:
+
+```bash
+npm run add-project -- \
+  --room-id "<SECOND_ROOM_ID>" \
+  --room-name "api-coding" \
+  --repo "/path/to/your/second-repo"
+```
+
+Then send `!new` in `api-coding` — it immediately spawns sessions inside `/path/to/your/second-repo`.
 
 ### Tier 2 — Optional Background Push & Watchdog (+3 minutes)
 

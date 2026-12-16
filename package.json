@@ -29,6 +29,7 @@
     "start": "node ./bin/herdr-acp-router.mjs",
     "watch": "node ./bin/herdr-watchd.mjs",
     "init": "node ./bin/herdr-acp-setup.mjs init",
+    "add-project": "node ./bin/herdr-acp-setup.mjs add-project",
     "doctor": "node ./bin/herdr-acp-setup.mjs doctor",
     "test": "tmp=$(mktemp -d /tmp/herdr-acp-test-XXXXXX); trap 'rm -rf \"$tmp\"' EXIT; HERDR_DATA_DIR=\"$tmp\" node --test --test-concurrency=1 test/*.test.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"
