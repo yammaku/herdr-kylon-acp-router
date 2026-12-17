@@ -912,6 +912,169 @@ export async function scanBoundSessionsForAsyncWakeups({
 }
 
 /**
+ * Scan all live child (and grandchild) terminals owned by any thread-bound Chief and bubble
+ * any `blocked` permission/confirmation dialog directly into the owning Chief's Kylon Thread
+ * as a 1-tap approval card targeted at that exact child terminal.
+ *
+ * Runs even while the parent Chief is `working` or in a live ACP turn (e.g. sitting in `hc wait`),
+ * skips children that already have their own dedicated thread route, and dedupes once per
+ * `(childAddress, status_ms)` in the parent Chief's watermark.
+ */
+export async function scanChildBlockedDialogs({
+  config,
+  watermarkStore,
+  hcClientFactory = createHcClient,
+  notifyRunner = runChiefNotify,
+  richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
+  logger = log,
+}) {
+  const routes = Array.isArray(config?.routes) ? config.routes : [];
+  const threadRoutes = routes.filter((r) => r?.target && r?.match?.threadRootId);
+  if (threadRoutes.length === 0) return [];
+
+  const hc = hcClientFactory(config.hcBin || process.env.HERDR_HC_BIN || 'hc');
+  if (typeof hc.list !== 'function') return [];
+
+  let terminals;
+  try {
+    terminals = await hc.list();
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(terminals) || terminals.length === 0) return [];
+
+  const byAddress = new Map();
+  const liveAddresses = new Set();
+  for (const t of terminals) {
+    if (!t?.address) continue;
+    byAddress.set(t.address, t);
+    if (t.state === 'live') liveAddresses.add(t.address);
+  }
+
+  // Map bound Chief routes by their live address AND name
+  const routeByKey = new Map();
+  const boundTargets = new Set();
+  for (const r of threadRoutes) {
+    boundTargets.add(r.target);
+    routeByKey.set(r.target, r);
+    const matchedTerm = terminals.find((t) => t?.state === 'live' && (t.name === r.target || t.address === r.target));
+    if (matchedTerm?.address) {
+      boundTargets.add(matchedTerm.address);
+      routeByKey.set(matchedTerm.address, r);
+    }
+  }
+
+  const results = [];
+  for (const term of terminals) {
+    if (!term?.address || term.state !== 'live') continue;
+    if (!term.parent) continue;
+
+    // Skip if this terminal already has its own dedicated Kylon thread route
+    if (boundTargets.has(term.address) || (term.name && boundTargets.has(term.name))) continue;
+
+    const listStatus = typeof term.status === 'string' ? term.status : term.status?.state || '';
+    if (listStatus !== 'blocked') continue;
+
+    // Walk up the parent chain (max depth 5) to find the owning bound Chief route
+    let ownerRoute = null;
+    let curParent = String(term.parent).trim();
+    const visited = new Set([term.address]);
+    for (let depth = 0; depth < 5 && curParent; depth++) {
+      if (visited.has(curParent)) break;
+      visited.add(curParent);
+      if (routeByKey.has(curParent)) {
+        ownerRoute = routeByKey.get(curParent);
+        break;
+      }
+      const pNode = byAddress.get(curParent);
+      if (!pNode?.parent) break;
+      curParent = String(pNode.parent).trim();
+    }
+    if (!ownerRoute) continue;
+
+    let childInfo;
+    try {
+      childInfo = await hc.get(term.address);
+    } catch {
+      continue;
+    }
+    if (childInfo?.state !== 'live' || childInfo?.status?.state !== 'blocked') continue;
+
+    const blockedKey = Number(childInfo.status_ms) || 1;
+    const parentTarget = ownerRoute.target;
+    const parentWm = (await watermarkStore?.read(parentTarget).catch(() => null)) || {};
+    const prevAlerts =
+      parentWm.blockedChildAlerts && typeof parentWm.blockedChildAlerts === 'object'
+        ? parentWm.blockedChildAlerts
+        : {};
+    if (prevAlerts[term.address] === blockedKey) {
+      continue;
+    }
+
+    let blockedScreen = '';
+    try {
+      const snap = await hc.read(term.address, 35);
+      blockedScreen = snap?.text || '';
+    } catch {
+      blockedScreen = '';
+    }
+
+    const payload = buildBlockedDialogPayload({
+      target: parentTarget,
+      info: childInfo,
+      screenText: blockedScreen,
+      hadIncomingMessage: false,
+      parentTarget,
+      childAddress: term.address,
+    });
+    const childLabel = childInfo.name && childInfo.name !== term.address ? `${childInfo.name}（${term.address}）` : term.address;
+    const formatted = {
+      coreText: payload.text,
+      text: `${payload.text}\n\n（如需在终端手动操作，可针对子代理 \`${term.address}\` 放行；或直接点下方卡片一键确认。）`,
+      hasCard: true,
+      attachmentCount: 0,
+      hasRichPayload: true,
+      paths: [],
+      htmlItems: [],
+      cardSpecs: [payload.cardSpec],
+      cardFilePaths: [],
+    };
+    const delivery = await deliverUpdate({
+      formatted,
+      target: parentTarget,
+      roomId: ownerRoute.match.roomId || '',
+      threadRootId: ownerRoute.match.threadRootId,
+      title: `子代理 ${childLabel} 等待确认弹窗`,
+      urgent: true,
+      notifyRunner,
+      richDeliverer,
+      logger,
+    });
+
+    // Prune dead child addresses while recording this alert
+    const nextAlerts = {};
+    for (const [addr, ts] of Object.entries(prevAlerts)) {
+      if (liveAddresses.has(addr)) nextAlerts[addr] = ts;
+    }
+    nextAlerts[term.address] = blockedKey;
+    await watermarkStore?.write(parentTarget, { blockedChildAlerts: nextAlerts }).catch(() => {});
+
+    logger(
+      `bubbled child blocked-dialog approval card child=${term.address} (${childInfo.name || 'unnamed'}) parent=${parentTarget} mode=${delivery.mode} thread=${ownerRoute.match.threadRootId}`
+    );
+    results.push({
+      parentTarget,
+      childAddress: term.address,
+      childName: childInfo.name || '',
+      action: 'child_blocked_notified',
+      mode: delivery.mode,
+    });
+  }
+
+  return results;
+}
+
+/**
  * Scan for newly started named top-level `hc` sessions inside registered project repos
  * (where `project.autoAttachNamedSessions === true`) and automatically open their dedicated
  * Kylon Thread via `chief-thread open` after a short grace period.
@@ -1045,6 +1208,7 @@ async function runDaemon() {
             asyncStabilityMap,
             seenTerminalAddresses,
           });
+          await scanChildBlockedDialogs({ config, watermarkStore });
           await scanForNewAutoAttachSessions({ config, seenTerminalAddresses });
         } catch (err) {
           log(`watchd scan error: ${err.message}`);

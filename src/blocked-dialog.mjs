@@ -22,17 +22,31 @@ function extractDialogSnippet(screenText = '') {
 /**
  * Build a human-readable explanation + 1-tap Kylon approval card for a blocked session.
  */
-export function buildBlockedDialogPayload({ target, info, screenText = '', hadIncomingMessage = false } = {}) {
+export function buildBlockedDialogPayload({
+  target,
+  info,
+  screenText = '',
+  hadIncomingMessage = false,
+  parentTarget = '',
+  childAddress = '',
+} = {}) {
   const safeTarget = String(target || 'session').trim();
+  const safeChildAddr = String(childAddress || '').trim();
+  const isChild = Boolean(safeChildAddr);
+  const childName = String(info?.name || '').trim();
+  const childDisplay = childName && childName !== safeChildAddr ? `${childName}（${safeChildAddr}）` : safeChildAddr;
+  const safeParent = String(parentTarget || safeTarget).trim();
   const kind = String(info?.status?.kind || 'permission').trim();
   const rawMsg = String(info?.status?.msg || '').trim();
   const shortMsg = rawMsg.length > 500 ? `${rawMsg.slice(0, 500)}…` : rawMsg;
   const snippet = extractDialogSnippet(screenText);
 
   const lines = [
-    hadIncomingMessage
-      ? `\`${safeTarget}\` 当前卡在终端确认弹窗（\`${kind}\`），刚才那条消息暂未送入，以免误触弹窗选项。`
-      : `\`${safeTarget}\` 当前卡在终端确认弹窗（\`${kind}\`），正在等你确认后才能继续执行。`,
+    isChild
+      ? `子代理 \`${childDisplay}\`（隶属 \`${safeParent}\`）当前卡在终端确认弹窗（\`${kind}\`），正在等你确认后才能继续执行。`
+      : hadIncomingMessage
+        ? `\`${safeTarget}\` 当前卡在终端确认弹窗（\`${kind}\`），刚才那条消息暂未送入，以免误触弹窗选项。`
+        : `\`${safeTarget}\` 当前卡在终端确认弹窗（\`${kind}\`），正在等你确认后才能继续执行。`,
   ];
   if (shortMsg) {
     lines.push('', `待确认内容：\`${shortMsg}\``);
@@ -40,16 +54,25 @@ export function buildBlockedDialogPayload({ target, info, screenText = '', hadIn
   if (snippet) {
     lines.push('', '当前弹窗画面：', '```', snippet, '```');
   }
-  lines.push('', '请直接在下方卡片一键处理（处理后如有未发出的指令，再发或让它继续即可）。');
+  lines.push(
+    '',
+    isChild
+      ? '请直接在下方卡片一键处理该子代理弹窗（处理后子代理会自动继续执行）。'
+      : '请直接在下方卡片一键处理（处理后如有未发出的指令，再发或让它继续即可）。'
+  );
 
   const cardSpec = {
-    question: `请处理 \`${safeTarget}\` 的终端确认弹窗（未点选前保持暂停等待）`,
+    question: isChild
+      ? `请处理子代理 \`${childDisplay}\` 的终端确认弹窗（未点选前保持暂停等待）`
+      : `请处理 \`${safeTarget}\` 的终端确认弹窗（未点选前保持暂停等待）`,
     actions: [
       { actionId: 'blocked_approve', label: '允许执行（发送 Yes）', style: 'primary' },
       { actionId: 'blocked_deny', label: '拒绝该操作（选 No）', style: 'danger' },
       { actionId: 'blocked_cancel', label: '取消弹窗（发送 Esc）', style: 'secondary' },
     ],
-    fallbackText: `请处理终端确认弹窗（${safeTarget}）：选择允许执行（Yes）、拒绝该操作（No）或取消弹窗（Esc）；未点选前保持等待。`,
+    fallbackText: isChild
+      ? `请处理子代理终端确认弹窗（${childDisplay} [child:${safeChildAddr}]，父会话：${safeParent}）：选择允许执行（Yes）、拒绝该操作（No）或取消弹窗（Esc）；未点选前保持等待。`
+      : `请处理终端确认弹窗（${safeTarget}）：选择允许执行（Yes）、拒绝该操作（No）或取消弹窗（Esc）；未点选前保持等待。`,
   };
 
   return {
@@ -66,16 +89,65 @@ export function parseBlockedCardInteraction(userText) {
   if (!/Interaction:/i.test(raw)) return null;
   if (!/请处理.*终端确认弹窗|blocked_(?:approve|deny|cancel)/i.test(raw)) return null;
 
+  const childMatch = raw.match(/\[child:([A-Za-z0-9._/-]{1,64})\]/);
+  const childAddress = childMatch ? childMatch[1] : '';
+
   if (/允许执行（发送 Yes）|blocked_approve/i.test(raw)) {
-    return { decision: 'approve', keys: ['enter'], label: '允许执行（Enter）' };
+    return { decision: 'approve', keys: ['enter'], label: '允许执行（Enter）', childAddress };
   }
   if (/拒绝该操作（选 No）|blocked_deny/i.test(raw)) {
-    return { decision: 'deny', keys: ['down', 'enter'], label: '拒绝该操作（No）' };
+    return { decision: 'deny', keys: ['down', 'enter'], label: '拒绝该操作（No）', childAddress };
   }
   if (/取消弹窗（发送 Esc）|blocked_cancel/i.test(raw)) {
-    return { decision: 'cancel', keys: ['esc'], label: '取消弹窗（Esc）' };
+    return { decision: 'cancel', keys: ['esc'], label: '取消弹窗（Esc）', childAddress };
   }
   return null;
+}
+
+/**
+ * Mechanically verify that `childAddress` is a live descendant (child / grandchild, up to depth 5)
+ * of `parentTarget` so a blocked-dialog card in one Chief's thread can never send keys to another
+ * Chief's or unrelated terminal.
+ */
+export async function isDescendantTerminal(hc, { childAddress, parentTarget, maxDepth = 5 } = {}) {
+  const safeChild = String(childAddress || '').trim();
+  const safeParent = String(parentTarget || '').trim();
+  if (!safeChild || !safeParent) return { ok: false, reason: 'missing_target' };
+
+  let parentInfo;
+  try {
+    parentInfo = await hc.get(safeParent);
+  } catch (err) {
+    return { ok: false, reason: `parent_not_found:${err.message}` };
+  }
+  const parentAddress = String(parentInfo?.address || '').trim();
+  const parentNames = new Set([safeParent, parentAddress, parentInfo?.name].filter(Boolean));
+
+  const byAddress = new Map();
+  if (typeof hc.list === 'function') {
+    const all = await hc.list().catch(() => []);
+    for (const t of all) {
+      if (t?.address) byAddress.set(t.address, t);
+    }
+  }
+
+  let cur = safeChild;
+  const visited = new Set();
+  for (let depth = 0; depth < maxDepth; depth++) {
+    if (!cur || visited.has(cur)) break;
+    visited.add(cur);
+    let node = byAddress.get(cur);
+    if (!node) {
+      node = await hc.get(cur).catch(() => null);
+    }
+    if (!node || !node.parent) break;
+    const p = String(node.parent).trim();
+    if (parentNames.has(p)) {
+      return { ok: true, parentAddress };
+    }
+    cur = p;
+  }
+  return { ok: false, reason: 'not_a_descendant' };
 }
 
 /**
@@ -109,29 +181,45 @@ export async function handleBlockedCardInteraction(userText, { route, hc } = {})
     return '当前线程未绑定本机会话，无法处理弹窗。';
   }
 
-  let info;
-  try {
-    info = await hc.get(route.target);
-  } catch (err) {
-    return `未找到会话 \`${route.target}\`（${err.message}）。`;
+  const targetAddr = action.childAddress || route.target;
+  const isChild = Boolean(action.childAddress);
+
+  if (isChild) {
+    const check = await isDescendantTerminal(hc, {
+      childAddress: targetAddr,
+      parentTarget: route.target,
+    });
+    if (!check.ok) {
+      return `安全拒绝：终端 \`${targetAddr}\` 不是当前会话 \`${route.target}\` 旗下的活动子代理，已阻止按键操作。`;
+    }
   }
 
+  let info;
+  try {
+    info = await hc.get(targetAddr);
+  } catch (err) {
+    return `未找到${isChild ? '子代理' : '会话'} \`${targetAddr}\`（${err.message}）。`;
+  }
+
+  const displayLabel =
+    isChild && info?.name && info.name !== targetAddr ? `${info.name}（${targetAddr}）` : targetAddr;
+
   if (info?.state !== 'live') {
-    return `会话 \`${route.target}\` 当前未运行（state=${info?.state || 'unknown'}）。`;
+    return `${isChild ? '子代理' : '会话'} \`${displayLabel}\` 当前未运行（state=${info?.state || 'unknown'}）。`;
   }
 
   if (info?.status?.state !== 'blocked') {
-    return `\`${route.target}\` 当前已不在弹窗等待状态（state=${info?.status?.state || 'idle'}），无需重复按键。`;
+    return `${isChild ? '子代理 ' : ''}\`${displayLabel}\` 当前已不在弹窗等待状态（state=${info?.status?.state || 'idle'}），无需重复按键。`;
   }
 
   let keys = action.keys;
   if ((action.decision === 'approve' || action.decision === 'deny') && typeof hc.read === 'function') {
-    const snap = await hc.read(route.target, 25).catch(() => ({ text: '' }));
+    const snap = await hc.read(targetAddr, 25).catch(() => ({ text: '' }));
     if (isNoFirstDialog(snap?.text || '')) {
       keys = action.decision === 'approve' ? ['down', 'enter'] : ['enter'];
     }
   }
 
-  await hc.keys(route.target, keys);
-  return `已向 \`${route.target}\` 发送「${action.label}」，弹窗已解除并继续执行。`;
+  await hc.keys(targetAddr, keys);
+  return `已向${isChild ? '子代理 ' : ''}\`${displayLabel}\` 发送「${action.label}」，弹窗已解除并继续执行。`;
 }
