@@ -10,6 +10,8 @@ import { createKylonFeedback } from './kylon-feedback.mjs';
 import { createKylonThreadsClient } from './kylon-threads.mjs';
 import { tryHandleVerifiedSessionBind } from './session-bind.mjs';
 import { createAsyncDeliveryStore, tryHandleVerifiedAsyncDelivery } from './async-delivery.mjs';
+import { createWatermarkStore } from './watermark-store.mjs';
+import { needsRestartRecovery, attemptRestartRecovery } from './session-recovery.mjs';
 import { handleBlockedCardInteraction } from './blocked-dialog.mjs';
 import {
   extractAttachmentDirectives,
@@ -580,10 +582,39 @@ export function createAcpServer({
           return;
         }
 
-        // Download & stage any inbound Kylon attachments via `hc put` before forwarding to Chief
+        // Download & stage any inbound Kylon attachments via `hc put` before forwarding to Chief.
+        // If the target session rebooted (`stopped_by_restart` or bare shell), recover it FIRST so
+        // `hc put` stages attachments into the fresh live terminal slot.
         let promptForChief = effectiveUserText;
         const inboundWarnings = [];
         if (hasInboundAttachments) {
+          if (typeof hc.get === 'function') {
+            try {
+              const preInfo = await hc.get(route.target);
+              if (needsRestartRecovery(preInfo) && !route?.handedOverTo?.threadRootId) {
+                const preRecovery = await attemptRestartRecovery({
+                  target: route.target,
+                  info: preInfo,
+                  route,
+                  project,
+                  config,
+                  hc,
+                  watermarkStore: createWatermarkStore(),
+                  logger,
+                });
+                if (!preRecovery.recovered) {
+                  const errMsg =
+                    preRecovery.message ||
+                    `目标会话 \`${route.target}\` 当前不可用（state=${preInfo.state}），未送达消息。`;
+                  emitAgentMessage(sessionId, config.tagReplies ? formatTaggedReply(errMsg, route) : errMsg);
+                  sendResult(id, { stopReason: 'end_turn' });
+                  return;
+                }
+              }
+            } catch {
+              // Let forwardToChief handle missing target cleanly
+            }
+          }
           const { staged, warnings } = await inboundAttachmentStager({
             attachments: parsed.attachments,
             target: route.target,

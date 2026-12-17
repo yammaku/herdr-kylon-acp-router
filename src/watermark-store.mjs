@@ -92,6 +92,7 @@ export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
         deliveredReply = '',
         transcriptPath = '',
         transcriptCreatedMs = null,
+        resumeMeta = null,
       } = {}
     ) {
       return this.write(target, {
@@ -106,6 +107,7 @@ export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
               ...(typeof transcriptCreatedMs === 'number' ? { transcriptCreatedMs } : {}),
             }
           : {}),
+        ...(resumeMeta && typeof resumeMeta === 'object' ? { resumeMeta } : {}),
         lastDeliveredReply: String(deliveredReply || '').slice(-4000),
         lastDeliveredReplyHash: hashText(deliveredReply),
         lastDeliveredScreenTail: String(screenText || '').slice(-2000),

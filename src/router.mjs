@@ -7,6 +7,11 @@ import {
   isForegroundPromptIdle,
 } from './reply-extractor.mjs';
 import { readNativeTurnReplyWithMeta } from './native-transcript.mjs';
+import {
+  needsRestartRecovery,
+  attemptRestartRecovery,
+  captureResumeMeta,
+} from './session-recovery.mjs';
 import { createTurnStateStore } from './turn-state.mjs';
 import { createWatchStore } from './watch-store.mjs';
 import { createWatermarkStore, getKnownTranscriptPath } from './watermark-store.mjs';
@@ -3222,19 +3227,44 @@ export async function forwardToChief({
     };
   }
 
-  if (info.state !== 'live') {
-    if (route.handedOverTo?.threadRootId) {
-      const nextLink = formatThreadLink({
-        workspaceId: parsed?.workspaceId,
-        roomId: parsed?.roomId || route.match?.roomId,
-        threadRootId: route.handedOverTo.threadRootId,
-        label: route.handedOverTo.title || route.handedOverTo.target,
-      });
+  if (info.state !== 'live' && route.handedOverTo?.threadRootId) {
+    const nextLink = formatThreadLink({
+      workspaceId: parsed?.workspaceId,
+      roomId: parsed?.roomId || route.match?.roomId,
+      threadRootId: route.handedOverTo.threadRootId,
+      label: route.handedOverTo.title || route.handedOverTo.target,
+    });
+    return {
+      text: `会话 \`${route.target}\` 已结束（state=${info.state}），并已交接给新会话 ${nextLink}。请移步新线程继续对话。`,
+      stopReason: 'end_turn',
+    };
+  }
+
+  // Host/daemon reboot self-healing: never type human prose into a bare login shell (`zsh`)
+  // or fail silently on `stopped_by_restart`; automatically resume the saved CLI session first.
+  if (needsRestartRecovery(info)) {
+    const recoveryProject = resolveProject(config, parsed) || resolveProjectByCwd(config, info?.cwd || '');
+    const recovery = await attemptRestartRecovery({
+      target: route.target,
+      info,
+      route,
+      project: recoveryProject,
+      config,
+      hc,
+      watermarkStore,
+    });
+    if (!recovery.recovered) {
       return {
-        text: `会话 \`${route.target}\` 已结束（state=${info.state}），并已交接给新会话 ${nextLink}。请移步新线程继续对话。`,
+        text:
+          recovery.message ||
+          `目标会话 \`${route.target}\` 当前不可用（state=${info.state}），未送达消息。`,
         stopReason: 'end_turn',
       };
     }
+    info = recovery.info;
+  }
+
+  if (info.state !== 'live') {
     return {
       text: `目标会话 \`${route.target}\` 当前不是运行状态（state=${info.state}），无法送达消息。`,
       stopReason: 'end_turn',
@@ -3682,16 +3712,24 @@ async function executeSingleTurn({
       createdAt: new Date().toISOString(),
     };
     await watchStore?.write(route.target, watchTicket);
+    const earlyInfo = outcome.latestInfo || beforeInfo;
+    const earlyTranscript = outcome.transcriptPath || knownTranscriptPath;
     await watermarkStore
       ?.markDelivered(route.target, {
-        turn: outcome.latestInfo?.turn,
-        statusMs: outcome.latestInfo?.status_ms,
+        turn: earlyInfo?.turn,
+        statusMs: earlyInfo?.status_ms,
         deliveredReply: outcome.settledReply,
-        transcriptPath: outcome.transcriptPath || knownTranscriptPath,
+        transcriptPath: earlyTranscript,
         transcriptCreatedMs:
-          typeof (outcome.latestInfo?.created_ms ?? beforeInfo?.created_ms) === 'number'
-            ? (outcome.latestInfo?.created_ms ?? beforeInfo?.created_ms)
+          typeof (earlyInfo?.created_ms ?? beforeInfo?.created_ms) === 'number'
+            ? (earlyInfo?.created_ms ?? beforeInfo?.created_ms)
             : null,
+        resumeMeta: captureResumeMeta({
+          info: earlyInfo,
+          transcriptPath: earlyTranscript,
+          project: turnProject,
+          existingMeta: cachedWm?.resumeMeta,
+        }),
       })
       .catch(() => {});
     if (typeof spawnWatcher === 'function') {
@@ -3755,14 +3793,21 @@ async function executeSingleTurn({
       afterStatusMsg: outcome.latestInfo?.status?.msg || '',
     });
 
+  const finalTranscript = nativeRes.transcriptPath || knownTranscriptPath;
   await watermarkStore
     ?.markDelivered(route.target, {
       turn: outcome.latestInfo?.turn,
       statusMs: outcome.latestInfo?.status_ms,
       screenText: afterSnap.text || '',
       deliveredReply: reply,
-      transcriptPath: nativeRes.transcriptPath || knownTranscriptPath,
+      transcriptPath: finalTranscript,
       transcriptCreatedMs: typeof finalInfo?.created_ms === 'number' ? finalInfo.created_ms : null,
+      resumeMeta: captureResumeMeta({
+        info: finalInfo,
+        transcriptPath: finalTranscript,
+        project: turnProject,
+        existingMeta: cachedWm?.resumeMeta,
+      }),
     })
     .catch(() => {});
 

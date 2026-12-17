@@ -19,6 +19,7 @@ import {
   isForegroundPromptIdle,
 } from '../src/reply-extractor.mjs';
 import { readNativeTurnReplyWithMeta } from '../src/native-transcript.mjs';
+import { isBareShellSession, captureResumeMeta } from '../src/session-recovery.mjs';
 import {
   isPromptAttachEnabled,
   findNewUnboundTopLevelSessions,
@@ -638,6 +639,8 @@ export async function scanBoundSessionsForAsyncWakeups({
       continue;
     }
     if (info?.state !== 'live') continue;
+    // Never treat a post-reboot bare shell (`zsh`/`bash` with `status: null`) as an active Chief
+    if (isBareShellSession(info)) continue;
 
     let wm = await watermarkStore.read(target);
 
@@ -873,6 +876,12 @@ export async function scanBoundSessionsForAsyncWakeups({
       deliveredReply: latestReply,
       transcriptPath: asyncTranscriptPath,
       transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+      resumeMeta: captureResumeMeta({
+        info,
+        transcriptPath: asyncTranscriptPath,
+        project: (config?.projects || []).find((p) => p?.roomId === route.match?.roomId) || null,
+        existingMeta: wm?.resumeMeta,
+      }),
     });
     asyncStabilityMap.delete(target);
   }

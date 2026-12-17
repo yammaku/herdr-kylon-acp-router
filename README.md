@@ -32,7 +32,7 @@ More importantly, coding-only tools are built for **coding harnesses talking to 
 | --- | --- | --- |
 | **Coding session purity** | Kylon injects full workspace rules, room policies, memory & multi-agent prompts into every coding turn | **100% pure native CLI session** — zero Kylon prompt bloat, zero extra bridge LLM tokens |
 | **Multi-model switching** | Locked to one CLI/provider per agent | **Switch models in place (`!switch`)** across Antigravity, Claude Code, and Codex inside the *same* thread using native logs |
-| **Persistence & takeover** | Tied to Kylon turns | Lives permanently in `herdr-core` (`hc`): survives restarts, runs background sub-workers, and lets you `hc attach` on desktop anytime |
+| **Persistence & takeover** | Tied to Kylon turns | Lives permanently in `herdr-core` (`hc`): survives restarts, auto-recovers (`--resume`) after host reboots without typing into bare shells, runs sub-workers, and lets you `hc attach` on desktop anytime |
 | **Long builds & async work** | Easy to hit turn timeouts or miss background completions | Programmatic watcher (`herdr-watchd`) delivers background completions, rich files, and 1-tap approval cards automatically |
 
 ### Concrete "Aha Moment" Examples

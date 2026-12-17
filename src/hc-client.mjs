@@ -137,5 +137,10 @@ export function createHcClient(hcBin = 'hc') {
       const { stdout } = await runExec(hcBin, ['put', '--json', target, filePath], { timeoutMs: 60000 });
       return JSON.parse(stdout);
     },
+
+    async rm(target) {
+      const { stdout } = await runExec(hcBin, ['rm', target], { timeoutMs: 15000 });
+      return stdout.trim();
+    },
   };
 }
