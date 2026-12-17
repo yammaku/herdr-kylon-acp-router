@@ -415,22 +415,44 @@ export async function processWatchTicket(
   }
   const ticketWm = await watermarkStore?.read(ticket.target).catch(() => null);
   const knownTranscriptPath = getKnownTranscriptPath(ticketWm, info);
+  const ticketMinTs = Number(ticket.sentAtMs) > 0 ? Number(ticket.sentAtMs) - 5000 : 0;
   let nativeRes = await readNativeTurnReplyWithMeta(info, {
     sentText: ticket.sentText || '',
+    minTimestampMs: ticketMinTs,
     requireSettled: statusState === 'working',
     knownTranscriptPath,
-  }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
-  if (!nativeRes.reply && statusState !== 'working') {
-    // Fallback on finished turns if prompt was wrapped/normalized differently or woken by a system message
+  }).catch(() => ({ reply: '', transcriptPath: null, settled: false, foundUserTurn: false }));
+  let usedPromptlessFallback = false;
+  if (!nativeRes.reply && !nativeRes.foundUserTurn) {
+    // Fallback when prompt wasn't recorded in the native transcript (e.g. swallowed by a transient
+    // CLI survey, wrapped/normalized differently, or superseded by background-task / `<hc from>`
+    // wakeups while still `working`). Keep `requireSettled: true` while working so mid-tool chatter
+    // is never leaked, and deduplicate against already-delivered watermark text below.
+    usedPromptlessFallback = true;
     nativeRes = await readNativeTurnReplyWithMeta(info, {
+      minTimestampMs: statusState === 'working' ? ticketMinTs : 0,
+      requireSettled: statusState === 'working',
       knownTranscriptPath: nativeRes.transcriptPath || knownTranscriptPath,
-    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false }));
+    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false, foundUserTurn: false }));
+  }
+  let nativeReply = nativeRes.reply || '';
+  let suppressedAlreadyDelivered = false;
+  if (usedPromptlessFallback && nativeReply && !ticket.lastDeliveredText) {
+    const prevWmReply = String(ticketWm?.lastDeliveredReply || '').trim();
+    const trimmedNative = nativeReply.trim();
+    if (prevWmReply && (prevWmReply === trimmedNative || prevWmReply.includes(trimmedNative))) {
+      nativeReply = '';
+      suppressedAlreadyDelivered = true;
+    }
   }
   const nativeUnsettledWorking =
-    statusState === 'working' && Boolean(nativeRes.transcriptPath) && !nativeRes.settled;
+    statusState === 'working' &&
+    Boolean(nativeRes.transcriptPath) &&
+    Boolean(nativeRes.foundUserTurn) &&
+    !nativeRes.settled;
   const fullReply =
-    nativeRes.reply ||
-    (nativeUnsettledWorking
+    nativeReply ||
+    (nativeUnsettledWorking || suppressedAlreadyDelivered
       ? ''
       : extractNewReply({
           beforeText: ticket.beforeText || '',

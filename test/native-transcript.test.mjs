@@ -450,3 +450,88 @@ test('parseClaudeTranscriptTail filters mid-tool stop_reason=tool_use narrations
   assert.doesNotMatch(finished.reply, /campaign notes|latest build status/);
 });
 
+test('readAgyTurnReplyWithMeta distinguishes matched mid-tool turn (foundUserTurn=true) from missing prompt (foundUserTurn=false)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-agy-found-'));
+  try {
+    const convDir = join(root, 'aaaa1111-bbbb-cccc-dddd-eeee22223333', '.system_generated', 'logs');
+    await mkdir(convDir, { recursive: true });
+    const fullLog = join(convDir, 'transcript_full.jsonl');
+
+    const lines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: '2026-12-17T07:35:00Z',
+        content: '<USER_REQUEST>\nStart the three foundation tasks\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-17T07:45:00Z',
+        content: 'Previous settled update delivered already.',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-17T08:02:00Z',
+        content: 'All 3 foundation tasks passed review and PR #2416 is open.',
+      }),
+    ];
+    await writeFile(fullLog, lines.join('\n') + '\n', 'utf8');
+
+    const info = {
+      status: { app: 'antigravity', state: 'working' },
+      cwd: '/Volumes/Dev/code/Eva',
+      foreground: {
+        argv: ['agy', '--resume', 'aaaa1111-bbbb-cccc-dddd-eeee22223333'],
+        cwd: '/Volumes/Dev/code/Eva',
+      },
+    };
+
+    // Unmatched sentText (e.g. swallowed by transient CLI survey) -> foundUserTurn=false
+    const unmatched = await readAgyTurnReplyWithMeta(info, {
+      sentText: 'Swallowed follow-up message never recorded in transcript',
+      requireSettled: true,
+      brainRoot: root,
+      knownTranscriptPath: fullLog,
+    });
+    assert.equal(unmatched.foundUserTurn, false);
+    assert.equal(unmatched.settled, false);
+    assert.equal(unmatched.reply, '');
+
+    // Promptless fallback -> finds latest settled update cleanly
+    const promptless = await readAgyTurnReplyWithMeta(info, {
+      requireSettled: true,
+      brainRoot: root,
+      knownTranscriptPath: fullLog,
+    });
+    assert.equal(promptless.foundUserTurn, true);
+    assert.equal(promptless.settled, true);
+    assert.match(promptless.reply, /PR #2416/);
+
+    // Now append a mid-tool PLANNER_RESPONSE -> matched turn reports foundUserTurn=true, settled=false
+    lines.push(
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-17T08:03:00Z',
+        content: 'Checking build status...',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'git status' } }],
+      })
+    );
+    await writeFile(fullLog, lines.join('\n') + '\n', 'utf8');
+
+    const midTool = await readAgyTurnReplyWithMeta(info, {
+      sentText: 'Start the three foundation tasks',
+      requireSettled: true,
+      brainRoot: root,
+      knownTranscriptPath: fullLog,
+    });
+    assert.equal(midTool.foundUserTurn, true);
+    assert.equal(midTool.settled, false);
+    assert.equal(midTool.reply, '');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

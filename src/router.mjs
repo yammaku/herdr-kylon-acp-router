@@ -2997,6 +2997,17 @@ export async function handleSwitchCardInteraction(
   });
 }
 
+/**
+ * Detect non-blocking CLI inline feedback surveys (e.g., Antigravity's
+ * "How's the CLI experience so far? ... [0] Skip") that intercept keystrokes
+ * when pasted into the terminal via `hc send`. Strictly excludes permission,
+ * trust, or confirmation prompts.
+ */
+export function hasTransientCliSurvey(screenText) {
+  const lines = String(screenText || '').split(/\r?\n/).slice(-14).join('\n');
+  return /How's the CLI experience so far\?/i.test(lines) && /\[0\]\s*Skip/i.test(lines);
+}
+
 async function waitUntilIdleOrBlocked({
   target,
   config,
@@ -3119,15 +3130,24 @@ async function waitUntilIdleOrBlocked({
         let candidate = '';
         let candidateTranscriptPath = '';
         if (!spinnerActive && (!isClaude || promptIdle)) {
-          const nativeRes = await readNativeTurnReplyWithMeta(latestInfo, {
+          let nativeRes = await readNativeTurnReplyWithMeta(latestInfo, {
             sentText: firstSendText,
             minTimestampMs: turnStartedMs ? turnStartedMs - 5000 : 0,
             requireSettled: !isClaude,
             knownTranscriptPath,
-          }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
+          }).catch(() => ({ reply: '', transcriptPath: null, settled: false, foundUserTurn: false }));
+          if (!nativeRes.reply && !nativeRes.foundUserTurn && turnStartedMs > 0) {
+            nativeRes = await readNativeTurnReplyWithMeta(latestInfo, {
+              minTimestampMs: turnStartedMs - 2000,
+              requireSettled: !isClaude,
+              knownTranscriptPath: nativeRes.transcriptPath || knownTranscriptPath,
+            }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false, foundUserTurn: false }));
+          }
           candidate = nativeRes.reply || '';
           candidateTranscriptPath = nativeRes.transcriptPath || '';
-          if (!candidate && !(nativeRes.transcriptPath && !nativeRes.settled)) {
+          const nativeUnsettled =
+            Boolean(nativeRes.transcriptPath) && Boolean(nativeRes.foundUserTurn) && !nativeRes.settled;
+          if (!candidate && !nativeUnsettled) {
             candidate = extractNewReply({
               beforeText,
               afterText: screenText,
@@ -3586,8 +3606,14 @@ async function executeSingleTurn({
   };
 
   const beforeInfo = await hc.get(route.target);
-  const beforeSnap = await hc.read(route.target, config.readHistoryLines);
-  const beforeText = beforeSnap.text || '';
+  let beforeSnap = await hc.read(route.target, config.readHistoryLines);
+  let beforeText = beforeSnap.text || '';
+  if (hasTransientCliSurvey(beforeText) && typeof hc.keys === 'function') {
+    await hc.keys(route.target, ['0']).catch(() => {});
+    await new Promise((r) => setTimeout(r, 350));
+    beforeSnap = await hc.read(route.target, config.readHistoryLines).catch(() => beforeSnap);
+    beforeText = beforeSnap?.text || beforeText;
+  }
   const turnProject = resolveProject(config, ctx) || resolveProjectByCwd(config, beforeInfo?.cwd || '');
   const promptMountEnabled = isPromptAttachEnabled(turnProject);
   const beforeSessionKeys = promptMountEnabled
@@ -3705,6 +3731,7 @@ async function executeSingleTurn({
       beforeText,
       beforeStatusMsg,
       sentText: effectivePrompt,
+      sentAtMs: turnStartedMs,
       lastDeliveredText: outcome.settledReply,
       expectedTurn: beforeInfo?.turn,
       readHistoryLines: config.readHistoryLines || 200,
@@ -3756,6 +3783,7 @@ async function executeSingleTurn({
       beforeText,
       beforeStatusMsg,
       sentText: effectivePrompt,
+      sentAtMs: turnStartedMs,
       lastDeliveredText: '',
       expectedTurn: beforeInfo?.turn,
       readHistoryLines: config.readHistoryLines || 200,

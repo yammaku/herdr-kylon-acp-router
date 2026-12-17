@@ -315,7 +315,7 @@ export function parseAgyTranscriptTail(
     requireSettled,
   });
   return {
-    foundUserTurn: Boolean(reply),
+    foundUserTurn: true,
     reply,
     latestTimestampMs,
     settled,
@@ -495,7 +495,7 @@ export async function readAgyTurnReplyWithMeta(
   } = {}
 ) {
   if (detectProviderFromInfo(info) !== 'agy') {
-    return { provider: detectProviderFromInfo(info), reply: '', transcriptPath: null, settled: false };
+    return { provider: detectProviderFromInfo(info), reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
   }
 
   const readOnce = async () => {
@@ -505,7 +505,7 @@ export async function readAgyTurnReplyWithMeta(
       knownTranscriptPath,
     });
     if (!transcriptPath) {
-      return { provider: 'agy', reply: '', transcriptPath: null, settled: false };
+      return { provider: 'agy', reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
     }
     for (const windowBytes of TAIL_WINDOWS) {
       try {
@@ -515,20 +515,21 @@ export async function readAgyTurnReplyWithMeta(
           minTimestampMs,
           requireSettled,
         });
-        if (parsed.foundUserTurn && parsed.reply) {
+        if (parsed.foundUserTurn) {
           return {
             provider: 'agy',
             reply: parsed.reply,
             transcriptPath,
             settled: parsed.settled,
+            foundUserTurn: true,
           };
         }
         if (!truncated) break;
       } catch {
-        return { provider: 'agy', reply: '', transcriptPath, settled: false };
+        return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false };
       }
     }
-    return { provider: 'agy', reply: '', transcriptPath, settled: false };
+    return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false };
   };
 
   let res = await readOnce();
@@ -883,7 +884,7 @@ export async function readCodexTurnReplyWithMeta(
       knownTranscriptPath,
     });
     if (!transcriptPath) {
-      return { provider: 'codex', reply: '', transcriptPath: null, settled: false };
+      return { provider: 'codex', reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
     }
     for (const windowBytes of TAIL_WINDOWS) {
       try {
@@ -893,20 +894,21 @@ export async function readCodexTurnReplyWithMeta(
           minTimestampMs,
           requireSettled,
         });
-        if (parsed.foundUserTurn && parsed.reply) {
+        if (parsed.foundUserTurn) {
           return {
             provider: 'codex',
             reply: parsed.reply,
             transcriptPath,
             settled: parsed.settled,
+            foundUserTurn: true,
           };
         }
         if (!truncated) break;
       } catch {
-        return { provider: 'codex', reply: '', transcriptPath, settled: false };
+        return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false };
       }
     }
-    return { provider: 'codex', reply: '', transcriptPath, settled: false };
+    return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false };
   };
 
   let res = await readOnce();
@@ -952,7 +954,7 @@ export async function readNativeTurnReplyWithMeta(info, options = {}) {
           ...(options.claudeSessionsRoot ? { sessionsRoot: options.claudeSessionsRoot } : {}),
         }).catch(() => null)
       : null;
-    return { provider: 'claude', reply: reply || '', transcriptPath, settled: Boolean(reply) };
+    return { provider: 'claude', reply: reply || '', transcriptPath, settled: Boolean(reply), foundUserTurn: Boolean(reply) };
   }
 
   if (provider === 'agy') {
@@ -977,7 +979,7 @@ export async function readNativeTurnReplyWithMeta(info, options = {}) {
     });
   }
 
-  return { provider, reply: '', transcriptPath: null, settled: false };
+  return { provider, reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
 }
 
 export async function readNativeTurnReply(info, options = {}) {

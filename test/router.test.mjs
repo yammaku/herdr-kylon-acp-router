@@ -15,7 +15,7 @@ import { processWatchTicket, scanForNewAutoAttachSessions, scanBoundSessionsForA
 import { createAsyncDeliveryStore, extractAsyncDeliveryTrigger, tryHandleVerifiedAsyncDelivery } from '../src/async-delivery.mjs';
 import { createAcpServer } from '../src/acp-server.mjs';
 import { findNewerHumanMessages, createKylonFeedback } from '../src/kylon-feedback.mjs';
-import { forwardToChief, handleShortcut, formatTaggedReply } from '../src/router.mjs';
+import { forwardToChief, handleShortcut, formatTaggedReply, hasTransientCliSurvey } from '../src/router.mjs';
 import { createTurnStateStore } from '../src/turn-state.mjs';
 import {
   extractAttachmentDirectives,
@@ -3074,6 +3074,182 @@ test('blocked permission dialog: forwardToChief shows 1-tap approval card instea
       { route: { target: 'chief2' }, hc: mockHc }
     );
     assert.match(dupReply, /已不在弹窗等待状态/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('hasTransientCliSurvey detects Antigravity feedback survey and forwardToChief dismisses it before hc.send', async () => {
+  const surveyScreen = [
+    'Some previous output',
+    '',
+    " How's the CLI experience so far? Help us improve:",
+    ' [1] Good  [2] Fine  [3] Bad  [0] Skip',
+    '',
+    '? for shortcuts                       auto · Gemini 4 Neon · xhigh · 2 task(s) · /tasks',
+  ].join('\n');
+  assert.equal(hasTransientCliSurvey(surveyScreen), true);
+  assert.equal(hasTransientCliSurvey('Allow Bash(git push)?\n> 1. Yes\n  2. No'), false);
+
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-survey-dismiss-'));
+  try {
+    const events = [];
+    let surveyCleared = false;
+    let promptSent = false;
+    const mockHc = {
+      async get() {
+        return { address: 't100', name: 'chief-agy', state: 'live', turn: 10, status: { app: 'antigravity', state: 'idle' } };
+      },
+      async read() {
+        if (!surveyCleared) return { text: surveyScreen };
+        if (!promptSent) return { text: 'Some previous output\n> ' };
+        return { text: 'Some previous output\n> Proceed with option A\n\nConfirmed and continuing now.\n> ' };
+      },
+      async keys(_target, keyList) {
+        events.push({ op: 'keys', keyList });
+        if (keyList[0] === '0') surveyCleared = true;
+      },
+      async send(_target, text) {
+        promptSent = true;
+        events.push({ op: 'send', text, surveyCleared });
+        return { started: true, wait: { reason: 'status', status: 'done' } };
+      },
+    };
+    const res = await forwardToChief({
+      userText: 'Proceed with option A',
+      parsed: { roomId: 'r1', threadRootId: 'th1', triggerMessageId: 'm1' },
+      route: { target: 'chief-agy', mode: 'turn' },
+      config: { hcBin: 'mock-hc', readHistoryLines: 100, waitChunkSeconds: 30, maxWaitRounds: 1 },
+      hc: mockHc,
+      stateStore: createTurnStateStore(join(dir, 'state')),
+      watchStore: createWatchStore(join(dir, 'watch')),
+      watermarkStore: createWatermarkStore(join(dir, 'wm')),
+    });
+    assert.equal(events[0].op, 'keys');
+    assert.deepEqual(events[0].keyList, ['0']);
+    assert.equal(events[1].op, 'send');
+    assert.equal(events[1].surveyCleared, true);
+    assert.match(res.text, /Confirmed and continuing now/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('processWatchTicket delivers settled native progress while working even when sentText never landed in transcript', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watchd-swallowed-'));
+  try {
+    const transcriptPath = join(dir, 'transcript_full.jsonl');
+    const oldDelivered = 'First spec update already delivered to Kylon.';
+    const newProgress = 'All 3 foundation tasks passed review and PR #2416 is open.';
+
+    // Case 1: Only the already-delivered reply exists in transcript -> must NOT re-deliver
+    const initialLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: '2026-12-17T07:35:00Z',
+        content: '<USER_REQUEST>\nEarlier task\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-17T07:45:00Z',
+        content: oldDelivered,
+      }),
+    ];
+    await writeFile(transcriptPath, initialLines.join('\n') + '\n', 'utf8');
+
+    const watchStore = createWatchStore(join(dir, 'watches'));
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    await watermarkStore.markDelivered('usecase-cheif', {
+      turn: 26,
+      statusMs: 1797492667924,
+      deliveredReply: oldDelivered,
+      transcriptPath,
+      transcriptCreatedMs: 1797247008260,
+    });
+    const ticket = {
+      hcBin: 'mock-hc',
+      target: 'usecase-cheif',
+      roomId: 'room1',
+      threadRootId: 'thr1',
+      beforeText: oldDelivered,
+      sentText: 'Swallowed follow-up message never recorded as USER_INPUT',
+      lastDeliveredText: '',
+      expectedTurn: 26,
+      readHistoryLines: 200,
+      reason: 'timeout',
+      createdAt: new Date().toISOString(),
+    };
+    await watchStore.write('usecase-cheif', ticket);
+
+    const delivered = [];
+    const mockHc = {
+      async get() {
+        return {
+          address: 't100',
+          name: 'usecase-cheif',
+          state: 'live',
+          turn: 26,
+          created_ms: 1797247008260,
+          status: { app: 'antigravity', state: 'working' },
+          status_ms: 1797492667924,
+          cwd: '/Volumes/Dev/code/Eva',
+        };
+      },
+      async read() {
+        return { text: `${oldDelivered}\n\n${newProgress}\n> \n? for shortcuts` };
+      },
+    };
+    const stabilityMap = new Map();
+
+    // Tick with ONLY oldDelivered in transcript: no duplicate delivery!
+    for (let i = 0; i < 4; i++) {
+      await processWatchTicket(ticket, {
+        watchStore,
+        watermarkStore,
+        stabilityMap,
+        hcClientFactory: () => mockHc,
+        notifyRunner: async (args) => {
+          delivered.push(args);
+        },
+        richDeliverer: null,
+        logger: () => {},
+      });
+    }
+    assert.equal(delivered.length, 0);
+
+    // Case 2: Append genuinely new settled progress -> delivered cleanly after 3 stable ticks!
+    await writeFile(
+      transcriptPath,
+      [
+        ...initialLines,
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-17T08:02:20Z',
+          content: newProgress,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    for (let i = 0; i < 3; i++) {
+      const freshTicket = await watchStore.read('usecase-cheif');
+      await processWatchTicket(freshTicket, {
+        watchStore,
+        watermarkStore,
+        stabilityMap,
+        hcClientFactory: () => mockHc,
+        notifyRunner: async (args) => {
+          delivered.push(args);
+        },
+        richDeliverer: null,
+        logger: () => {},
+      });
+    }
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0][1], /PR #2416/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
