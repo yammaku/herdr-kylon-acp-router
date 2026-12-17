@@ -20,6 +20,7 @@ import {
   downloadAndStageInboundAttachments,
   appendInboundAttachmentsNote,
 } from './attachments.mjs';
+import { rewriteLocalFileLinks } from './local-file-links.mjs';
 import { extractRichUiDirectives, publishRichUi } from './ui-cards.mjs';
 import {
   handleShortcut,
@@ -498,18 +499,32 @@ export function createAcpServer({
 
             let finalText = afterRichUi;
             const allWarnings = [...parseWarnings];
+            let preUploadedByPath = {};
 
             if (paths.length > 0) {
-              const { attachedIds, warnings } = await attachmentUploader({
+              const { attachedIds, uploadedByPath, warnings } = await attachmentUploader({
                 paths,
                 ctx: parsed,
                 kylonBin: config.kylonBin,
                 logger,
               });
+              if (uploadedByPath) preUploadedByPath = uploadedByPath;
               allWarnings.push(...warnings);
               if (!finalText && attachedIds.length > 0) {
                 finalText = `已附上 ${attachedIds.length} 个文件。`;
               }
+            }
+
+            if (finalText && finalText.includes('file://')) {
+              const rewritten = await rewriteLocalFileLinks({
+                text: finalText,
+                ctx: parsed,
+                kylonBin: config.kylonBin,
+                uploadFilesFn: localFileUploader,
+                preUploadedByPath,
+                logger,
+              });
+              finalText = rewritten.text;
             }
 
             if (htmlItems.length > 0 || cardSpecs.length > 0 || cardFilePaths.length > 0) {
@@ -659,18 +674,32 @@ export function createAcpServer({
 
         let finalText = afterRichUi;
         const allWarnings = [...inboundWarnings, ...parseWarnings];
+        let preUploadedByPath = {};
 
         if (paths.length > 0) {
-          const { attachedIds, warnings } = await attachmentUploader({
+          const { attachedIds, uploadedByPath, warnings } = await attachmentUploader({
             paths,
             ctx: parsed,
             kylonBin: config.kylonBin,
             logger,
           });
+          if (uploadedByPath) preUploadedByPath = uploadedByPath;
           allWarnings.push(...warnings);
           if (!finalText && attachedIds.length > 0) {
             finalText = `已附上 ${attachedIds.length} 个文件。`;
           }
+        }
+
+        if (finalText && finalText.includes('file://')) {
+          const rewritten = await rewriteLocalFileLinks({
+            text: finalText,
+            ctx: parsed,
+            kylonBin: config.kylonBin,
+            uploadFilesFn: localFileUploader,
+            preUploadedByPath,
+            logger,
+          });
+          finalText = rewritten.text;
         }
 
         const allCardSpecs = [

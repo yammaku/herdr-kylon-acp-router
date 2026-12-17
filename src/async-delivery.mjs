@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { uploadLocalFiles } from './attachments.mjs';
+import { rewriteLocalFileLinks } from './local-file-links.mjs';
 import { publishRichUi } from './ui-cards.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -309,7 +310,7 @@ export async function tryHandleVerifiedAsyncDelivery({
 
   try {
     // 1. Upload validated local attachments directly into the target Room
-    const { uploadedIds, warnings: uploadWarnings } = await uploadFilesFn({
+    const { uploadedIds, uploadedByPath, warnings: uploadWarnings } = await uploadFilesFn({
       paths: manifest.attachmentPaths || [],
       ctx,
       kylonBin,
@@ -317,11 +318,31 @@ export async function tryHandleVerifiedAsyncDelivery({
       exec,
     });
 
+    // 1b. Rewrite local `file://` markdown links into Kylon preview links (for readable
+    //     docs/media) or clean inline code (for source files / missing / sensitive paths).
+    let rewrittenManifestText = manifest.text || '';
+    if (rewrittenManifestText.includes('file://')) {
+      const rewritten = await rewriteLocalFileLinks({
+        text: rewrittenManifestText,
+        ctx,
+        kylonBin,
+        exec,
+        uploadFilesFn,
+        preUploadedByPath: uploadedByPath || {},
+        logger,
+      });
+      rewrittenManifestText = rewritten.text;
+    }
+
     const resolvedMentionUserId =
       manifest.mentionUserId ||
       (Array.isArray(config?.allowedUserIds) ? String(config.allowedUserIds[0] || '').trim() : '') ||
       DEFAULT_OWNER_USER_ID;
-    const effectiveManifest = { ...manifest, mentionUserId: resolvedMentionUserId };
+    const effectiveManifest = {
+      ...manifest,
+      text: rewrittenManifestText,
+      mentionUserId: resolvedMentionUserId,
+    };
 
     // 2. Post the main message + inline attachments into the Session Thread (`--notify-only` avoids loops)
     const msgText = formatDeliveredThreadMessage(effectiveManifest, uploadWarnings);

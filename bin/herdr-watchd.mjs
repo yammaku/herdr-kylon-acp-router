@@ -27,6 +27,7 @@ import {
 } from '../src/router.mjs';
 import { extractRichUiDirectives } from '../src/ui-cards.mjs';
 import { extractAttachmentDirectives } from '../src/attachments.mjs';
+import { inspectLocalFileLinks, downgradeLocalFileLinks } from '../src/local-file-links.mjs';
 import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
 import { buildBlockedDialogPayload } from '../src/blocked-dialog.mjs';
 import { runChiefNotify, resolveWebhookEntry, DEFAULT_WEBHOOKS_PATH } from './chief-notify.mjs';
@@ -93,9 +94,11 @@ export function splitNotifyChunks(text, maxChars = PLAIN_NOTIFY_CHUNK_CHARS) {
 function formatNotifyBody(rawDelta, { target, turn, isFinal }) {
   const { cleanedText: afterAttach, paths } = extractAttachmentDirectives(rawDelta || '');
   const { cleanedText: bodyText, cardSpecs, cardFilePaths, htmlItems } = extractRichUiDirectives(afterAttach);
+  const fileLinkInfo = inspectLocalFileLinks(bodyText);
   const hasCard = cardSpecs.length > 0 || cardFilePaths.length > 0;
   const attachmentCount = paths.length + htmlItems.length;
-  const hasRichPayload = hasCard || attachmentCount > 0;
+  const hasUploadableFileLinks = fileLinkInfo.uploadableCount > 0;
+  const hasRichPayload = hasCard || attachmentCount > 0 || hasUploadableFileLinks;
   const hints = [];
   if (hasCard) {
     hints.push('本轮末尾包含选择卡片，发 `!last` 可立即渲染为原生点选卡片');
@@ -107,14 +110,16 @@ function formatNotifyBody(rawDelta, { target, turn, isFinal }) {
   const core =
     bodyText ||
     (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}）${hasRichPayload ? '' : '，发 `!last` 查看完整输出'}。` : '');
+  const plainSafeBody = fileLinkInfo.totalCount > 0 ? downgradeLocalFileLinks(bodyText) : bodyText;
   const fallbackCore =
-    bodyText ||
+    plainSafeBody ||
     (isFinal ? `\`${target}\` 后台任务已完成（turn ${turn ?? '?'}），发 \`!last\` 查看完整输出。` : '');
   return {
     coreText: core,
     text: fallbackCore ? `${fallbackCore}${suffix}` : '',
     hasCard,
     attachmentCount,
+    hasUploadableFileLinks,
     hasRichPayload,
     paths,
     htmlItems,

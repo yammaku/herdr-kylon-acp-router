@@ -132,15 +132,17 @@ export async function uploadLocalFiles({
   statFn = stat,
 } = {}) {
   if (!Array.isArray(paths) || paths.length === 0) {
-    return { uploadedIds: [], warnings: [] };
+    return { uploadedIds: [], uploadedByPath: {}, warnings: [] };
   }
   if (!ctx?.workspaceId || !ctx?.roomId) {
-    return { uploadedIds: [], warnings: ['缺少房间上下文，跳过附件上传。'] };
+    return { uploadedIds: [], uploadedByPath: {}, warnings: ['缺少房间上下文，跳过附件上传。'] };
   }
 
   const uploadedIds = [];
+  const uploadedByPath = {};
   const warnings = [];
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const seenBaseNames = new Set();
 
   for (const rawPath of paths.slice(0, 10)) {
     const absPath = resolve(rawPath);
@@ -163,7 +165,12 @@ export async function uploadLocalFiles({
     }
 
     const safeName = sanitizeFileName(basename(absPath));
-    const dest = `/workspace/channels/${ctx.roomId}/chief-attachments/${stamp}-${safeName}`;
+    let destName = `${stamp}-${safeName}`;
+    if (seenBaseNames.has(safeName)) {
+      destName = `${stamp}-${uploadedIds.length + 1}-${safeName}`;
+    }
+    seenBaseNames.add(safeName);
+    const dest = `/workspace/channels/${ctx.roomId}/chief-attachments/${destName}`;
 
     try {
       const out = await exec(kylonBin, [
@@ -186,6 +193,7 @@ export async function uploadLocalFiles({
         continue;
       }
       uploadedIds.push(fileId);
+      uploadedByPath[absPath] = fileId;
       logger(`uploaded attachment ${absPath} -> ${fileId}`);
     } catch (err) {
       logger(`upload failed for ${absPath}: ${err.message}`);
@@ -193,7 +201,7 @@ export async function uploadLocalFiles({
     }
   }
 
-  return { uploadedIds, warnings };
+  return { uploadedIds, uploadedByPath, warnings };
 }
 
 /**
@@ -207,7 +215,7 @@ export async function uploadAndAttachFiles({
   exec = runExec,
   statFn = stat,
 } = {}) {
-  const { uploadedIds, warnings } = await uploadLocalFiles({
+  const { uploadedIds, uploadedByPath, warnings } = await uploadLocalFiles({
     paths,
     ctx,
     kylonBin,
@@ -227,11 +235,11 @@ export async function uploadAndAttachFiles({
     } catch (err) {
       logger(`gateway attach failed: ${err.message}`);
       warnings.push(`附件挂载失败：${err.message}`);
-      return { attachedIds: [], warnings };
+      return { attachedIds: [], uploadedByPath, warnings };
     }
   }
 
-  return { attachedIds: uploadedIds, warnings };
+  return { attachedIds: uploadedIds, uploadedByPath, warnings };
 }
 
 /**
