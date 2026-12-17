@@ -21,7 +21,8 @@ Daily operations are **card-first** on mobile and desktop (zero extra LLM tokens
 | Mount an existing or Chief-spawned local session | New top-level sessions spawned by a Chief automatically attach a **1-tap "Mount as dedicated thread / Ignore"** card below the reply — or send `!sessions` in the main timeline anytime | Session thread / main timeline |
 | Interrupt, queue, fetch full reply, or stop | Send `!menu` and tap the action button | Session thread |
 | Switch model mid-thread without losing context | Send `!switch` (or tap **Switch Model** in `!menu`) | Session thread |
-| Approve a blocked terminal permission prompt | Tap **Approve / Deny / Cancel** on the automatic approval card (or send `!keys enter` / `!keys down enter` / `!keys esc`) | Session thread |
+| Approve a blocked terminal or sub-worker permission prompt | Tap **Approve / Deny / Cancel** on the automatic approval card — works for both the Chief itself and any blocked child/grandchild worker it spawned via `hc` (or send `!keys enter` / `!keys down enter` / `!keys esc` for the Chief itself) | Session thread |
+| Onboard a brand-new Kylon project room to another local repo | Run `npm run onboard-room -- --workspace-id ... --room-id ... --room-name ... --repo-path ... --coding-chief-id ...` (or install `templates/onboard-coding-room/SKILL.md` and ask your ops agent inside the new room) | New project room |
 | Archive an old Chief and hand over to a successor | Send `!handover` and confirm on the card | Project room |
 
 ---

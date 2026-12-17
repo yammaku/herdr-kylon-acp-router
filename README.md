@@ -37,7 +37,7 @@ More importantly, coding-only tools are built for **coding harnesses talking to 
 
 ### Concrete "Aha Moment" Examples
 
-- **Approve & review from your phone while travelling**: A Chief running on your Mac Mini hits a shell confirmation dialog → Kylon pushes a **1-tap Approve / Deny card** to your phone. You tap Approve; 5 minutes later it drops the rendered screenshots and a self-contained HTML comparison report directly into your thread.
+- **Approve & review from your phone while travelling**: A Chief (or any sub-worker / reviewer it spawned via `hc`) hits a shell confirmation or folder-trust dialog → Kylon pushes a **1-tap Approve / Deny card** straight into the Chief's thread (with mechanical descendant ownership verification so clicks can never touch another Chief's terminal). You tap Approve; 5 minutes later it drops the rendered screenshots and a self-contained HTML comparison report directly into your thread.
 - **Switch models mid-thread when you hit quota or want a second brain**: Antigravity finishes a first-principles architecture spec in a thread → you send `!switch`, tap **Claude Code** on the mobile card, and Claude takes over the **exact same thread** with the clean native handover context (and switching back later only sends the incremental delta).
 - **Let your Kylon assistant run the plumbing**: You ask your regular Kylon agent in `#coding-ops` to inspect a stuck session, clean up old tabs, add a second local repo, or tweak a router rule — while your actual coding Chiefs stay focused purely on product code.
 
@@ -80,7 +80,7 @@ Four simple conventions keep everything effortless:
 1. **1 local Git repo = 1 Private Kylon Room**: Keep project coding rooms private since sessions run local commands on your machine.
 2. **1 `Coding Chief` External Agent serves all your repos**: Link `herdr-kylon-acp-router` **once**. Invite that same `Coding Chief` into each project room and set it as the room's **default agent** so you never have to type `@Coding Chief`.
 3. **Room main timeline = Lobby; each Thread = 1 live `hc` session**: Send `!new` (or any message) in the room timeline to launch or mount sessions; each Chief gets its own clean 1:1 thread. (With the optional Herdr app, **1 Kylon Room maps 1-to-1 to 1 Herdr Space**, and **1 Thread maps to 1 named Tab**.)
-4. **Zero room clutter from sub-workers**: Child workers spawned by a Chief (`parent != null`) stay hidden under their parent. If a Chief spawns a brand-new live top-level named session (`parent == null`), the router never silently pollutes the room — it attaches a **1-tap "Mount as dedicated thread / Ignore"** card right below the reply (zero Kylon skills needed on the agent side).
+4. **Zero room clutter from sub-workers — with automatic popup bubbling**: Child workers spawned by a Chief (`parent != null`) stay hidden under their parent, and if any child (or grandchild) pauses on a permission or folder-trust dialog (`status = blocked`), `herdr-watchd` automatically bubbles a **1-tap Approve / Deny card** into the parent Chief's Kylon thread so you never have to walk back to the terminal. If a Chief spawns a brand-new live top-level named session (`parent == null`), the router never silently pollutes the room — it attaches a **1-tap "Mount as dedicated thread / Ignore"** card right below the reply (zero Kylon skills needed on the agent side).
 
 ---
 
@@ -101,7 +101,7 @@ one-time link URL is needed. Verify with `npm test` and `npm run doctor` when do
 
 3. **Approve the one-time link**: When your agent asks, create a **Custom (ACP)** External Agent in Kylon (e.g. `Coding Chief`), paste its one-time Link URL back to your agent, and add `Coding Chief` as the default agent of your project room.
 
-Your agent follows [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) end to end — installing missing prerequisites, discovering your Kylon IDs, generating `config/routes.json` via `npm run init`, linking the router, and verifying everything with `npm run doctor`. Adding a 2nd or 3rd repo later is one command (`npm run add-project`) or one message to your agent.
+Your agent follows [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) end to end — installing missing prerequisites, discovering your Kylon IDs, generating `config/routes.json` via `npm run init`, linking the router, and verifying everything with `npm run doctor`. Adding a 2nd or 3rd repo later is a single deterministic command (`npm run onboard-room`, or one sentence inside the new room using the [`templates/onboard-coding-room/SKILL.md`](templates/onboard-coding-room/SKILL.md) skill template). For multi-agent sub-workers (writable implementers + read-only cross-model reviewers), see the starter pack in [`templates/herdr-core-templates/`](templates/herdr-core-templates/README.md).
 
 ---
 
@@ -159,14 +159,25 @@ Setup is split into two tiers. **Start with Tier 1 (~2 minutes)** — you get fu
 
 ### Adding a 2nd or 3rd Project Repo
 
-No second router or second `kylon agent link` needed — create another private room, invite the same `Coding Chief` as default, and run:
+No second router or second `kylon agent link` needed — create another private room, invite the same `Coding Chief` (and your ops agent if using Tier 2), and run:
 
-```bash
-npm run add-project -- \
-  --room-id "<SECOND_ROOM_ID>" \
-  --room-name "api-coding" \
-  --repo "/path/to/your/second-repo"
-```
+- **Tier 1 (sync chat only)**:
+  ```bash
+  npm run add-project -- \
+    --room-id "<SECOND_ROOM_ID>" \
+    --room-name "api-coding" \
+    --repo "/path/to/your/second-repo"
+  ```
+- **Tier 1 + Tier 2 (full one-command onboarding: Herdr Space + 3 webhook Automations + `webhooks.json` + `routes.json` + default agent + watcher reload)** — run from inside the target room (or install [`templates/onboard-coding-room/SKILL.md`](templates/onboard-coding-room/SKILL.md)):
+  ```bash
+  npm run onboard-room -- \
+    --workspace-id "<WORKSPACE_ID>" \
+    --room-id "<SECOND_ROOM_ID>" \
+    --room-name "api-coding" \
+    --repo-path "/path/to/your/second-repo" \
+    --coding-chief-id "<CODING_CHIEF_AGENT_ID>" \
+    --json
+  ```
 
 ### Tier 2 — Optional Background Push & Watchdog (+3 minutes)
 

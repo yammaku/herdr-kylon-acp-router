@@ -171,3 +171,5 @@ node bin/herdr-onboard-room.mjs \
 ```
 
 Pass `--dry-run` to preview the plan without mutating files, or `--skip-webhooks` for Tier 1 sync-only onboarding.
+
+For one-sentence room onboarding directly from Kylon chat, install the generalized skill template at [`templates/onboard-coding-room/SKILL.md`](../templates/onboard-coding-room/SKILL.md). For clean multi-agent sub-worker orchestration (read/write role separation, zero `--no-parent`, zero polling timers), install the starter pack in [`templates/herdr-core-templates/README.md`](../templates/herdr-core-templates/README.md).
