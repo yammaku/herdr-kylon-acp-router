@@ -140,7 +140,13 @@ export async function isDescendantTerminal(hc, { childAddress, parentTarget, max
     if (!node) {
       node = await hc.get(cur).catch(() => null);
     }
-    if (!node || !node.parent) break;
+    if (!node) {
+      return { ok: false, reason: depth === 0 ? 'child_not_found' : 'not_a_descendant' };
+    }
+    if (depth === 0 && node.state && node.state !== 'live') {
+      return { ok: false, reason: 'child_not_live', state: node.state };
+    }
+    if (!node.parent) break;
     const p = String(node.parent).trim();
     if (parentNames.has(p)) {
       return { ok: true, parentAddress };
@@ -190,6 +196,9 @@ export async function handleBlockedCardInteraction(userText, { route, hc } = {})
       parentTarget: route.target,
     });
     if (!check.ok) {
+      if (check.reason === 'child_not_found' || check.reason === 'child_not_live') {
+        return `子代理 \`${targetAddr}\` 已结束或已清理，无需再确认。`;
+      }
       return `安全拒绝：终端 \`${targetAddr}\` 不是当前会话 \`${route.target}\` 旗下的活动子代理，已阻止按键操作。`;
     }
   }

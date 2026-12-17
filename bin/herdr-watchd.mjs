@@ -37,6 +37,7 @@ const LOG_FILE = resolve(__dirname, '../logs/watchd.log');
 const MAX_TICKET_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 const MAX_LIVE_LEASE_MS = 15 * 60 * 1000; // 15 minutes
 const POLL_INTERVAL_MS = 4000;
+const CHILD_BLOCKED_DEBOUNCE_MS = Number(process.env.HERDR_CHILD_BLOCKED_DEBOUNCE_MS) || 20000;
 const AUTO_ATTACH_GRACE_MS = 10000; // Wait 10s so explicit `chief-thread open --from ...` wins first
 
 function log(msg) {
@@ -927,6 +928,9 @@ export async function scanChildBlockedDialogs({
   notifyRunner = runChiefNotify,
   richDeliverer = notifyRunner === runChiefNotify ? triggerRichAsyncDelivery : null,
   logger = log,
+  nowMs = Date.now(),
+  debounceMs = CHILD_BLOCKED_DEBOUNCE_MS,
+  childBlockedSince = null,
 }) {
   const routes = Array.isArray(config?.routes) ? config.routes : [];
   const threadRoutes = routes.filter((r) => r?.target && r?.match?.threadRootId);
@@ -1009,6 +1013,28 @@ export async function scanChildBlockedDialogs({
         : {};
     if (prevAlerts[term.address] === blockedKey) {
       continue;
+    }
+
+    // Debounce transient startup/worktree trust popups (default 20s) so a parent Chief has time
+    // to auto-clear its own worktree trust dialog via `hc keys` without waking the user on mobile.
+    if (debounceMs > 0) {
+      let sinceMs = typeof childInfo.status_ms === 'number' && childInfo.status_ms > 0 ? childInfo.status_ms : 0;
+      if (sinceMs <= 0 || sinceMs > nowMs + 5000) {
+        if (childBlockedSince) {
+          const prev = childBlockedSince.get(term.address);
+          if (prev && prev.key === blockedKey) {
+            sinceMs = prev.firstSeenMs;
+          } else {
+            sinceMs = nowMs;
+            childBlockedSince.set(term.address, { key: blockedKey, firstSeenMs: nowMs });
+          }
+        } else {
+          sinceMs = nowMs;
+        }
+      }
+      if (nowMs - sinceMs < debounceMs) {
+        continue;
+      }
     }
 
     let blockedScreen = '';
@@ -1161,6 +1187,7 @@ async function runDaemon() {
   const watermarkStore = createWatermarkStore();
   const stabilityMap = new Map();
   const asyncStabilityMap = new Map();
+  const childBlockedSince = new Map();
   const seenTerminalAddresses = new Set();
 
   try {
@@ -1208,7 +1235,7 @@ async function runDaemon() {
             asyncStabilityMap,
             seenTerminalAddresses,
           });
-          await scanChildBlockedDialogs({ config, watermarkStore });
+          await scanChildBlockedDialogs({ config, watermarkStore, childBlockedSince });
           await scanForNewAutoAttachSessions({ config, seenTerminalAddresses });
         } catch (err) {
           log(`watchd scan error: ${err.message}`);

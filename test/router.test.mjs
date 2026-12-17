@@ -3315,6 +3315,24 @@ test('child blocked-dialog bubbling: watchd bubbles child & grandchild blocked d
     };
 
     const richDelivered = [];
+    // Within 20s debounce window (5s after status_ms): transient trust popup is held back so parent Chief can auto-clear it
+    const resEarly = await scanChildBlockedDialogs({
+      config: cfg,
+      watermarkStore: wmStore,
+      hcClientFactory: () => mockHc,
+      notifyRunner: async () => ({ ok: true }),
+      richDeliverer: async (opts) => {
+        richDelivered.push(opts);
+        return { delivered: true, eventId: `ev_early_${richDelivered.length}` };
+      },
+      nowMs: 1797500006000,
+      debounceMs: 20000,
+      logger: () => {},
+    });
+    assert.equal(resEarly.length, 0);
+    assert.equal(richDelivered.length, 0);
+
+    // After >= 20s still blocked: bubble to parent Chief's Kylon thread!
     const res1 = await scanChildBlockedDialogs({
       config: cfg,
       watermarkStore: wmStore,
@@ -3324,6 +3342,8 @@ test('child blocked-dialog bubbling: watchd bubbles child & grandchild blocked d
         richDelivered.push(opts);
         return { delivered: true, eventId: `ev_${richDelivered.length}` };
       },
+      nowMs: 1797500030000,
+      debounceMs: 20000,
       logger: () => {},
     });
 
@@ -3345,6 +3365,8 @@ test('child blocked-dialog bubbling: watchd bubbles child & grandchild blocked d
         richDelivered.push(opts);
         return { delivered: true, eventId: 'ev_dup' };
       },
+      nowMs: 1797500040000,
+      debounceMs: 20000,
       logger: () => {},
     });
     assert.equal(res2.length, 0);
@@ -3359,7 +3381,15 @@ test('child blocked-dialog bubbling: watchd bubbles child & grandchild blocked d
     assert.match(approveRes, /子代理.*gemini-review（t118）.*弹窗已解除/);
     assert.deepEqual(keysLog, [{ target: 't118', keys: ['down', 'enter'] }]);
 
-    // Security check: spoofed child card pointing at t999 (belonging to other-chief) is REFUSED with zero keys sent
+    // Stale card for an already-ended/removed child gives friendly notice instead of scary security rejection
+    const staleRes = await handleBlockedCardInteraction(
+      `UI card summary: 请处理子代理终端确认弹窗（rv-slice9 [child:t11p]，父会话：moment-chief）\nInteraction: Ray clicked "允许执行（发送 Yes）"`,
+      { route: { target: 'moment-chief' }, hc: mockHc }
+    );
+    assert.match(staleRes, /已结束或已清理/);
+    assert.equal(keysLog.length, 1);
+
+    // Security check: spoofed child card pointing at LIVE t999 (belonging to other-chief) is REFUSED with zero keys sent
     const spoofRes = await handleBlockedCardInteraction(
       `UI card summary: 请处理子代理终端确认弹窗（other [child:t999]，父会话：moment-chief）\nInteraction: Ray clicked "允许执行（发送 Yes）"`,
       { route: { target: 'moment-chief' }, hc: mockHc }
