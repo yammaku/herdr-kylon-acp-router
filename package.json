@@ -21,6 +21,7 @@
   "bin": {
     "herdr-acp-router": "./bin/herdr-acp-router.mjs",
     "herdr-acp-setup": "./bin/herdr-acp-setup.mjs",
+    "herdr-onboard-room": "./bin/herdr-onboard-room.mjs",
     "herdr-watchd": "./bin/herdr-watchd.mjs",
     "chief-notify": "./bin/chief-notify.mjs",
     "chief-thread": "./bin/chief-thread.mjs"
@@ -30,6 +31,7 @@
     "watch": "node ./bin/herdr-watchd.mjs",
     "init": "node ./bin/herdr-acp-setup.mjs init",
     "add-project": "node ./bin/herdr-acp-setup.mjs add-project",
+    "onboard-room": "node ./bin/herdr-onboard-room.mjs",
     "doctor": "node ./bin/herdr-acp-setup.mjs doctor",
     "test": "tmp=$(mktemp -d /tmp/herdr-acp-test-XXXXXX); trap 'rm -rf \"$tmp\"' EXIT; HERDR_DATA_DIR=\"$tmp\" node --test --test-concurrency=1 test/*.test.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"

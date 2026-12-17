@@ -153,3 +153,21 @@ Steps:
    npm run doctor
    ```
    Confirm `herdr-watchd` and `webhooks-config (mode 0600)` both show `[OK]`.
+
+---
+
+## Phase 6 — One-Command Onboarding for Additional Project Rooms
+
+Once your bridge is linked, you can onboard any new Kylon project room (creating/reusing a Herdr Space, creating the 3 room-scoped webhook Automations, saving all 3 capability URLs to `webhooks.json` before transfer, transferring them to your Coding Chief agent, updating `config/routes.json`, switching the room's default agent, and reloading `herdr-watchd`) in one deterministic command — run from an agent turn **inside the target room** so Kylon grants single-turn delegation:
+
+```bash
+node bin/herdr-onboard-room.mjs \
+  --workspace-id "<WORKSPACE_ID>" \
+  --room-id "<ROOM_ID>" \
+  --room-name "<ROOM_NAME>" \
+  --repo-path "<ABS_REPO_PATH>" \
+  --coding-chief-id "<CODING_CHIEF_AGENT_ID>" \
+  --json
+```
+
+Pass `--dry-run` to preview the plan without mutating files, or `--skip-webhooks` for Tier 1 sync-only onboarding.
