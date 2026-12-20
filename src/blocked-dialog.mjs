@@ -4,6 +4,35 @@
  * Claude Code, Antigravity, Codex, and any CLI agent running inside `herdr-core`.
  */
 
+import { isForegroundPromptIdle } from './reply-extractor.mjs';
+
+const REAL_BLOCKED_DIALOG_RE =
+  /\b(?:esc to (?:cancel|interrupt|reject)|enter to (?:confirm|select|submit)|allow once|always allow|yes,\s*i trust|no,\s*exit|do you want to|approve\s*\/\s*reject|\[y\/n\]|\(y\/n\))\b|^[❯›]\s*(?:\d+[.)]\s*)?(?:yes\b|no\b|allow\b|deny\b|approve\b|reject\b|proceed\b|trust\b|exit\b|cancel\b)/im;
+
+const AGY_PASSIVE_ARTIFACT_PILL_RE = /\b\d+\s+artifacts?\s*·\s*\/artifact\s+to\s+review\b/i;
+
+/**
+ * Isolated CLI compatibility guard for false-positive `status.state === 'blocked'` states
+ * where the terminal is actually idle at its normal input prompt (no interactive modal).
+ * Specifically, Antigravity (`agy`) displays a passive footer pill `N artifact · /artifact to review`
+ * above an idle `>` prompt after writing an artifact, which `herdr-core` reports as
+ * `{ app: "antigravity", kind: "permission", msg: "Approve plan", state: "blocked" }`.
+ */
+export function isPassiveBlockedStatus(info, screenText = '') {
+  if (info?.status?.state !== 'blocked') return false;
+  if (String(info?.status?.app || '').trim().toLowerCase() !== 'antigravity') return false;
+
+  const raw = String(screenText || '').replace(/\r\n/g, '\n');
+  if (!raw.trim()) return false;
+  if (!isForegroundPromptIdle(raw)) return false;
+
+  const tail = raw.split('\n').slice(-15).join('\n');
+  if (REAL_BLOCKED_DIALOG_RE.test(tail)) return false;
+
+  const msg = String(info?.status?.msg || '').trim();
+  return AGY_PASSIVE_ARTIFACT_PILL_RE.test(tail) || /^approve\s+plan$/i.test(msg);
+}
+
 function extractDialogSnippet(screenText = '') {
   const lines = String(screenText || '')
     .replace(/\r\n/g, '\n')
@@ -222,9 +251,13 @@ export async function handleBlockedCardInteraction(userText, { route, hc } = {})
   }
 
   let keys = action.keys;
-  if ((action.decision === 'approve' || action.decision === 'deny') && typeof hc.read === 'function') {
-    const snap = await hc.read(targetAddr, 25).catch(() => ({ text: '' }));
-    if (isNoFirstDialog(snap?.text || '')) {
+  if (typeof hc.read === 'function') {
+    const snap = await hc.read(targetAddr, 35).catch(() => ({ text: '' }));
+    const screenText = snap?.text || '';
+    if (isPassiveBlockedStatus(info, screenText)) {
+      return `${isChild ? '子代理 ' : ''}\`${displayLabel}\` 当前并没有真正的终端确认弹窗（仅是底部的被动 Artifact 审阅提示，终端已处于空闲输入状态），无需按键放行；直接发送下一条消息即可继续。`;
+    }
+    if ((action.decision === 'approve' || action.decision === 'deny') && isNoFirstDialog(screenText)) {
       keys = action.decision === 'approve' ? ['down', 'enter'] : ['enter'];
     }
   }

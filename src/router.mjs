@@ -28,7 +28,7 @@ import {
   resolveProjectByCwd,
 } from './config.mjs';
 import { formatThreadLink } from './kylon-threads.mjs';
-import { buildBlockedDialogPayload } from './blocked-dialog.mjs';
+import { buildBlockedDialogPayload, isPassiveBlockedStatus } from './blocked-dialog.mjs';
 import {
   detectProviderFromInfo,
   buildContextHandoffPack,
@@ -3020,6 +3020,9 @@ async function waitUntilIdleOrBlocked({
   turnStartedMs = 0,
   stopWhenPromptIdle = false,
   knownTranscriptPath = '',
+  forceSend = false,
+  beforeTurn = null,
+  beforeStatusMs = null,
 }) {
   const totalBudgetSeconds = (config.waitChunkSeconds || 90) * (config.maxWaitRounds || 6);
   const checkStepSeconds =
@@ -3052,6 +3055,7 @@ async function waitUntilIdleOrBlocked({
     try {
       if (waitedChecks === 1 && firstSendText !== null) {
         waitResult = await hc.send(target, firstSendText, {
+          force: forceSend,
           wait: true,
           timeoutSeconds: stepTimeout,
           signal,
@@ -3073,6 +3077,32 @@ async function waitUntilIdleOrBlocked({
     const statusState = latestInfo.status?.state || 'idle';
 
     if (statusState === 'blocked' || statusState === 'error') {
+      if (statusState === 'blocked' && typeof hc.read === 'function') {
+        const snap = await hc.read(target, 35).catch(() => ({ text: '' }));
+        if (isPassiveBlockedStatus(latestInfo, snap?.text || '')) {
+          // If `--force --wait` returned before the CLI started processing the new prompt
+          // (turn & status_ms unchanged), pause briefly and continue waiting for the new turn.
+          const unchangedBeforeTurn =
+            forceSend &&
+            firstSendText !== null &&
+            waitedChecks <= 2 &&
+            typeof beforeTurn === 'number' &&
+            typeof latestInfo?.turn === 'number' &&
+            latestInfo.turn === beforeTurn &&
+            (beforeStatusMs == null || latestInfo.status_ms === beforeStatusMs);
+          if (unchangedBeforeTurn) {
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          return {
+            cancelled: false,
+            latestInfo,
+            statusState: 'done',
+            passiveBlocked: true,
+            waitedSeconds: waitedChecks * checkStepSeconds,
+          };
+        }
+      }
       return {
         cancelled: false,
         latestInfo,
@@ -3293,28 +3323,38 @@ export async function forwardToChief({
 
   // Generic blocked-dialog guard: never throw raw `hc send` JSON error when any CLI session
   // is paused on an interactive permission/confirmation dialog; show the dialog + 1-tap card.
+  // Isolated CLI compatibility: if `herdr-core` reports a passive non-blocking banner as `blocked`
+  // while the foreground prompt is genuinely idle (e.g. Antigravity's `1 artifact · /artifact to review`),
+  // proceed normally with `hc send --force` instead of trapping the user in a fake approval loop.
+  let forceSend = false;
   if (info.status?.state === 'blocked' && !isNowCommand) {
     const blockedSnap =
       typeof hc.read === 'function'
         ? await hc.read(route.target, 35).catch(() => ({ text: '' }))
         : { text: '' };
-    const payload = buildBlockedDialogPayload({
-      target: route.target,
-      info,
-      screenText: blockedSnap?.text || '',
-      hadIncomingMessage: true,
-    });
-    return {
-      text: payload.text,
-      extraCards: [payload.cardSpec],
-      stopReason: 'end_turn',
-    };
+    if (isPassiveBlockedStatus(info, blockedSnap?.text || '')) {
+      forceSend = true;
+    } else {
+      const blockedKey = Number(info.status_ms) || 1;
+      await watermarkStore?.write(route.target, { lastBlockedStatusMs: blockedKey }).catch(() => {});
+      const payload = buildBlockedDialogPayload({
+        target: route.target,
+        info,
+        screenText: blockedSnap?.text || '',
+        hadIncomingMessage: true,
+      });
+      return {
+        text: payload.text,
+        extraCards: [payload.cardSpec],
+        stopReason: 'end_turn',
+      };
+    }
   }
 
   // Doorbell-only mode: fire-and-forget wakeup
   if (route.mode === 'doorbell') {
     await feedback?.markWorking(parsed, rawTrimmed);
-    await hc.send(route.target, cleanPrompt);
+    await hc.send(route.target, cleanPrompt, forceSend ? { force: true } : undefined);
     return {
       text: `已唤醒 \`${route.target}\`。`,
       silent: true,
@@ -3422,10 +3462,13 @@ export async function forwardToChief({
     }
 
     if (waitInFlight.statusState === 'blocked') {
+      const blockedInfo = waitInFlight.latestInfo || info;
+      const blockedKey = Number(blockedInfo?.status_ms) || 1;
+      await watermarkStore?.write(route.target, { lastBlockedStatusMs: blockedKey }).catch(() => {});
       const blockedSnap = await hc.read(route.target, 35).catch(() => ({ text: '' }));
       const payload = buildBlockedDialogPayload({
         target: route.target,
-        info: waitInFlight.latestInfo || info,
+        info: blockedInfo,
         screenText: blockedSnap?.text || '',
         hadIncomingMessage: true,
       });
@@ -3509,10 +3552,16 @@ export async function forwardToChief({
         afterText: doneSnap.text || '',
         sentText: saved.inFlight.sentText || '',
         beforeStatusMsg: saved.inFlight.beforeStatusMsg || '',
-        afterStatusMsg: info.status?.msg || '',
+        afterStatusMsg: forceSend ? '' : (info.status?.msg || ''),
       });
+    const alreadyDeliveredByWatchd =
+      prevWm &&
+      ((typeof prevWm.lastDeliveredTurn === 'number' &&
+        typeof info?.turn === 'number' &&
+        prevWm.lastDeliveredTurn >= info.turn) ||
+        (prevReply && String(prevWm.lastDeliveredReply || '').trim() === prevReply.trim()));
     await feedback?.markDone(saved.inFlight.ctx);
-    if (prevReply) {
+    if (prevReply && !alreadyDeliveredByWatchd) {
       collectedReplies.push({ label: '上一条已完成', text: prevReply });
     }
     await stateStore.write(route.target, { inFlight: null, queue: saved.queue });
@@ -3534,6 +3583,7 @@ export async function forwardToChief({
     watermarkStore,
     spawnWatcher,
     deadlineMs: turnDeadlineMs,
+    forceSend,
   });
 
   if (runResult.cancelled) {
@@ -3579,6 +3629,7 @@ async function executeSingleTurn({
   watermarkStore = defaultWatermarkStore,
   spawnWatcher = null,
   deadlineMs = null,
+  forceSend = false,
 }) {
   // Clear any prior background watch ticket so herdr-watchd never races this live turn
   await watchStore?.clear(route.target);
@@ -3669,6 +3720,9 @@ async function executeSingleTurn({
   const cachedWm = await watermarkStore?.read(route.target).catch(() => null);
   const knownTranscriptPath = getKnownTranscriptPath(cachedWm, beforeInfo);
 
+  const effectiveForceSend =
+    forceSend || (beforeInfo?.status?.state === 'blocked' && isPassiveBlockedStatus(beforeInfo, beforeText));
+
   let outcome;
   try {
     outcome = await waitUntilIdleOrBlocked({
@@ -3682,6 +3736,9 @@ async function executeSingleTurn({
       deadlineMs,
       turnStartedMs,
       knownTranscriptPath,
+      forceSend: effectiveForceSend,
+      beforeTurn: typeof beforeInfo?.turn === 'number' ? beforeInfo.turn : null,
+      beforeStatusMs: beforeInfo?.status_ms ?? null,
     });
   } finally {
     watcher?.stop();
@@ -3705,11 +3762,14 @@ async function executeSingleTurn({
   }
 
   if (outcome.statusState === 'blocked') {
+    const blockedInfo = outcome.latestInfo || beforeInfo;
+    const blockedKey = Number(blockedInfo?.status_ms) || 1;
     await watermarkStore?.clearLiveLease(route.target).catch(() => {});
+    await watermarkStore?.write(route.target, { lastBlockedStatusMs: blockedKey }).catch(() => {});
     const blockedSnap = await hc.read(route.target, 35).catch(() => ({ text: '' }));
     const payload = buildBlockedDialogPayload({
       target: route.target,
-      info: outcome.latestInfo || beforeInfo,
+      info: blockedInfo,
       screenText: blockedSnap?.text || '',
       hadIncomingMessage: false,
     });
@@ -3818,7 +3878,7 @@ async function executeSingleTurn({
       afterText: afterSnap.text || '',
       sentText: effectivePrompt,
       beforeStatusMsg,
-      afterStatusMsg: outcome.latestInfo?.status?.msg || '',
+      afterStatusMsg: outcome.passiveBlocked ? '' : (outcome.latestInfo?.status?.msg || ''),
     });
 
   const finalTranscript = nativeRes.transcriptPath || knownTranscriptPath;

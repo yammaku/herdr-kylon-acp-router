@@ -13,6 +13,7 @@ const CHROME_LINE_PATTERNS = [
   /^✻\s+\w+\s+for\s+/i,
   /^●\s*\[\d{2}:\d{2}:\d{2}\].*\brunning\s*$/i,
   /^●\s+Agent\([^)]+\)\s+·\s+.*(?:\d+[smh]|running|waiting|idle)\s*$/i,
+  /^\d+\s+artifacts?\s*·\s*\/artifact\s+to\s+review\b/i,
   /^[>❯›]\s*$/,
 ];
 

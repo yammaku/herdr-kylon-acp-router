@@ -8,7 +8,7 @@ import { parseIncomingPrompt, stripLeadingMentions } from '../src/prompt-parser.
 import { resolveRoute } from '../src/config.mjs';
 import { extractNewReply, extractLatestTurnReply, stripTrailingChrome, hasActiveForegroundSpinner, isForegroundPromptIdle, extractDeltaAfterDelivered } from '../src/reply-extractor.mjs';
 import { readClaudeTurnReply, parseClaudeTranscriptTail, encodeClaudeProjectDir } from '../src/claude-transcript.mjs';
-import { buildBlockedDialogPayload, handleBlockedCardInteraction } from '../src/blocked-dialog.mjs';
+import { buildBlockedDialogPayload, handleBlockedCardInteraction, isPassiveBlockedStatus } from '../src/blocked-dialog.mjs';
 import { createWatchStore } from '../src/watch-store.mjs';
 import { createWatermarkStore } from '../src/watermark-store.mjs';
 import { processWatchTicket, scanForNewAutoAttachSessions, scanBoundSessionsForAsyncWakeups, scanChildBlockedDialogs, triggerRichAsyncDelivery } from '../bin/herdr-watchd.mjs';
@@ -3399,4 +3399,214 @@ test('child blocked-dialog bubbling: watchd bubbles child & grandchild blocked d
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('passive Antigravity artifact review status is not treated as a real blocked dialog (forwardToChief uses --force, watchd delivers reply, stale card does not send Enter)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-passive-blocked-'));
+  try {
+    const passiveScreen = [
+      '  交互式 HTML 原型已做好。',
+      '',
+      '  KYLON_HTML: /tmp/ios-board-add-',
+      '  menu-mockup.html | iOS Board 添加菜单与 Quick Notes 对比原型',
+      '                                                 1 artifact · /artifact to review',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts                                      auto · Gemini 4 Neon · xhigh',
+    ].join('\n');
+
+    const passiveInfo = {
+      address: 't13c',
+      name: 'ux-chief',
+      cwd: '/tmp/nonexistent-passive-blocked-test',
+      created_ms: Date.now() + 86400_000,
+      state: 'live',
+      turn: 91,
+      status_ms: 1700000010000,
+      status: { app: 'antigravity', kind: 'permission', msg: 'Approve plan', state: 'blocked' },
+    };
+
+    // 1. Strict CLI-isolated classification
+    assert.equal(isPassiveBlockedStatus(passiveInfo, passiveScreen), true);
+    assert.equal(
+      isPassiveBlockedStatus(
+        { ...passiveInfo, status: { app: 'claude-code', kind: 'permission', msg: 'Approve plan', state: 'blocked' } },
+        passiveScreen
+      ),
+      false
+    );
+    assert.equal(
+      isPassiveBlockedStatus(
+        passiveInfo,
+        'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to confirm · Esc to cancel'
+      ),
+      false
+    );
+
+    // 2. Stale blocked card click on passive status does NOT blindly send Enter
+    const keysSent = [];
+    const staleReply = await handleBlockedCardInteraction(
+      'UI card summary: 请处理终端确认弹窗（ux-chief）\nInteraction: Ray clicked "允许执行（发送 Yes）"',
+      {
+        route: { target: 'ux-chief' },
+        hc: {
+          async get() { return passiveInfo; },
+          async read() { return { text: passiveScreen }; },
+          async keys(_t, k) { keysSent.push(k); },
+        },
+      }
+    );
+    assert.equal(keysSent.length, 0);
+    assert.match(staleReply, /并没有真正的终端确认弹窗/);
+
+    // 3. forwardToChief passes `force: true` and delivers reply even when the new turn also ends in passive blocked
+    const sendCalls = [];
+    let currentTurn = 91;
+    let currentStatusMs = 1700000010000;
+    let currentScreen = passiveScreen;
+    const mockHc = {
+      async get() {
+        return {
+          ...passiveInfo,
+          turn: currentTurn,
+          status_ms: currentStatusMs,
+        };
+      },
+      async read() {
+        return { text: currentScreen };
+      },
+      async send(_target, text, opts) {
+        sendCalls.push({ text, opts });
+        currentTurn = 92;
+        currentStatusMs = 1700000020000;
+        currentScreen = [
+          '> 选方案 A 开工',
+          '',
+          '  收到，按方案 A 开始落地。',
+          '                                                 1 artifact · /artifact to review',
+          '────────────────────────────────────────────────────────────────────────────────',
+          '>',
+          '────────────────────────────────────────────────────────────────────────────────',
+          '? for shortcuts                                      auto · Gemini 4 Neon · xhigh',
+        ].join('\n');
+        return { wait: { ended: true } };
+      },
+    };
+
+    const fwdRes = await forwardToChief({
+      userText: '选方案 A 开工',
+      parsed: { workspaceId: 'ws', roomId: 'rm', threadRootId: 'thr' },
+      route: { target: 'ux-chief', mode: 'reply' },
+      config: { readHistoryLines: 50 },
+      hc: mockHc,
+      stateStore: createTurnStateStore(join(dir, 'state')),
+      watchStore: createWatchStore(join(dir, 'watch')),
+      watermarkStore: createWatermarkStore(join(dir, 'wm')),
+    });
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].opts.force, true);
+    assert.match(fwdRes.text, /收到，按方案 A 开始落地/);
+    assert.equal(fwdRes.extraCards, undefined);
+
+    // 4. watchd async wakeup delivers the finished turn (with KYLON_HTML) instead of a fake blocked card
+    const wmStore = createWatermarkStore(join(dir, 'wm-async'));
+    const fakeTranscript = join(dir, 'transcript_full.jsonl');
+    await writeFile(
+      fakeTranscript,
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>\n给我一个 artifact HTML 的 mockup\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '交互式 HTML 原型已做好。\n\nKYLON_HTML: /tmp/ios-board-add-menu-mockup.html | iOS Board 添加菜单与 Quick Notes 对比原型',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    await wmStore.markDelivered('ux-chief', {
+      turn: 90,
+      statusMs: 1700000005000,
+      deliveredReply: 'old turn 90',
+      transcriptPath: fakeTranscript,
+      transcriptCreatedMs: passiveInfo.created_ms,
+    });
+    const richDelivered = [];
+    const watchHc = {
+      async get() { return passiveInfo; },
+      async read() {
+        return {
+          text: [
+            '> 给我一个 artifact HTML 的 mockup',
+            '',
+            passiveScreen,
+          ].join('\n'),
+        };
+      },
+    };
+    const cfg = {
+      hcBin: 'mock-hc',
+      projects: [{ roomId: 'rm', roomName: 'loaf-coding', repoPath: '/tmp/eva' }],
+      routes: [{ id: 'r1', match: { roomId: 'rm', threadRootId: 'thr' }, target: 'ux-chief' }],
+    };
+    const asyncRes = await scanBoundSessionsForAsyncWakeups({
+      config: cfg,
+      watermarkStore: wmStore,
+      asyncStabilityMap: new Map(),
+      hcClientFactory: () => watchHc,
+      notifyRunner: async () => ({ ok: true }),
+      richDeliverer: async (opts) => {
+        richDelivered.push(opts);
+        return { delivered: true, eventId: 'ev_passive_html' };
+      },
+      logger: () => {},
+    });
+    assert.equal(asyncRes.length, 1);
+    assert.equal(asyncRes[0].action, 'async_delivered');
+    assert.equal(richDelivered.length, 1);
+    assert.equal(richDelivered[0].cardSpecs.length, 0);
+    assert.deepEqual(richDelivered[0].htmlItems, [
+      { path: '/tmp/ios-board-add-menu-mockup.html', title: 'iOS Board 添加菜单与 Quick Notes 对比原型' },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractRichUiDirectives joins wrapped KYLON_HTML paths with trailing pipe title and ignores directives inside code fences', () => {
+  const sample = [
+    '当前弹窗画面：',
+    '```',
+    'KYLON_HTML: /tmp/inside-fence-',
+    'ignored.html | 不应解析',
+    'KYLON_ATTACH: /tmp/inside-fence.png',
+    '```',
+    '',
+    '交互式原型已做好。',
+    'KYLON_HTML: /Users/raymacmini/.gemini/antigravity-cli/brain/28587325-8dc2-44ec-9096-823f16b3c7d6/ios-board-add-',
+    'menu-mockup.html | iOS Board 添加菜单与 Quick Notes 对比原型',
+    'KYLON_ATTACH: /tmp/real-shot.png',
+  ].join('\n');
+
+  const attach = extractAttachmentDirectives(sample);
+  assert.deepEqual(attach.paths, ['/tmp/real-shot.png']);
+  assert.match(attach.cleanedText, /KYLON_ATTACH: \/tmp\/inside-fence\.png/);
+
+  const rich = extractRichUiDirectives(attach.cleanedText);
+  assert.deepEqual(rich.htmlItems, [
+    {
+      path: '/Users/raymacmini/.gemini/antigravity-cli/brain/28587325-8dc2-44ec-9096-823f16b3c7d6/ios-board-add-menu-mockup.html',
+      title: 'iOS Board 添加菜单与 Quick Notes 对比原型',
+    },
+  ]);
+  assert.match(rich.cleanedText, /KYLON_HTML: \/tmp\/inside-fence-/);
+  assert.match(rich.cleanedText, /ignored\.html \| 不应解析/);
 });

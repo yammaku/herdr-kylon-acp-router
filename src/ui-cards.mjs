@@ -286,13 +286,29 @@ export function extractRichUiDirectives(text) {
   // 3. Extract single-line KYLON_HTML and KYLON_CARD file directives (joining TUI-wrapped long paths)
   const keptLines = [];
   const lines = working.split('\n');
+  let inCodeFence = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inCodeFence = !inCodeFence;
+      keptLines.push(line);
+      continue;
+    }
+    if (inCodeFence) {
+      keptLines.push(line);
+      continue;
+    }
     const htmlMatch = line.match(/^\s*(?:[-*]\s*)?KYLON_HTML\s*[:：]\s*(.+?)\s*$/i);
     if (htmlMatch) {
       let raw = htmlMatch[1].trim();
-      while (i + 1 < lines.length && !raw.includes('|') && isWrappedPathContinuation(raw, lines[i + 1])) {
-        raw += lines[i + 1].trim();
+      while (i + 1 < lines.length && !raw.includes('|')) {
+        const nextLine = lines[i + 1];
+        if (/^\s*```/.test(nextLine)) break;
+        const nextTrimmed = nextLine.trim();
+        const nextPipeIdx = nextTrimmed.indexOf('|');
+        const nextPathPart = nextPipeIdx !== -1 ? nextTrimmed.slice(0, nextPipeIdx).trim() : nextTrimmed;
+        if (!isWrappedPathContinuation(raw, nextPathPart)) break;
+        raw += nextTrimmed;
         i++;
       }
       const pipeIdx = raw.indexOf('|');
@@ -307,7 +323,7 @@ export function extractRichUiDirectives(text) {
     const cardFileMatch = line.match(/^\s*(?:[-*]\s*)?KYLON_CARD\s*[:：]\s*(.+?)\s*$/i);
     if (cardFileMatch) {
       let rawPath = cardFileMatch[1].trim();
-      while (i + 1 < lines.length && isWrappedPathContinuation(rawPath, lines[i + 1])) {
+      while (i + 1 < lines.length && !/^\s*```/.test(lines[i + 1]) && isWrappedPathContinuation(rawPath, lines[i + 1])) {
         rawPath += lines[i + 1].trim();
         i++;
       }

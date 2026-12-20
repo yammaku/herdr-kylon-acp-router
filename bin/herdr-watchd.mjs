@@ -29,7 +29,7 @@ import { extractRichUiDirectives } from '../src/ui-cards.mjs';
 import { extractAttachmentDirectives } from '../src/attachments.mjs';
 import { inspectLocalFileLinks, downgradeLocalFileLinks } from '../src/local-file-links.mjs';
 import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
-import { buildBlockedDialogPayload } from '../src/blocked-dialog.mjs';
+import { buildBlockedDialogPayload, isPassiveBlockedStatus } from '../src/blocked-dialog.mjs';
 import { runChiefNotify, resolveWebhookEntry, DEFAULT_WEBHOOKS_PATH } from './chief-notify.mjs';
 import { runChiefThread } from './chief-thread.mjs';
 
@@ -379,9 +379,11 @@ export async function processWatchTicket(
     return { action: 'not_live' };
   }
 
-  const statusState = info.status?.state || 'idle';
+  const rawStatusState = info.status?.state || 'idle';
   const snap = await hc.read(ticket.target, Number(ticket.readHistoryLines) || 200);
   const screenText = snap?.text || '';
+  const passiveBlocked = rawStatusState === 'blocked' && isPassiveBlockedStatus(info, screenText);
+  const statusState = passiveBlocked ? 'done' : rawStatusState;
 
   // If the watched session hit an interactive confirmation/permission dialog, notify immediately
   // with a 1-tap approval card (once per dialog) and keep watching until it finishes!
@@ -465,7 +467,7 @@ export async function processWatchTicket(
           afterText: screenText,
           sentText: ticket.sentText || '',
           beforeStatusMsg: statusState === 'working' ? '' : (ticket.beforeStatusMsg || ''),
-          afterStatusMsg: statusState === 'working' ? '' : (info.status?.msg || ''),
+          afterStatusMsg: statusState === 'working' || passiveBlocked ? '' : (info.status?.msg || ''),
         }));
   const resolvedTranscriptPath = nativeRes.transcriptPath || knownTranscriptPath;
   const delta = extractDeltaAfterDelivered(fullReply, ticket.lastDeliveredText || '');
@@ -710,48 +712,55 @@ export async function scanBoundSessionsForAsyncWakeups({
       wm = await watermarkStore.clearLiveLease(target);
     }
 
-    const statusState = info.status?.state || 'idle';
+    const rawStatusState = info.status?.state || 'idle';
+    let statusState = rawStatusState;
+    let passiveBlocked = false;
 
     // Proactive blocked-dialog alert: immediately push a 1-tap approval card once per dialog
     if (statusState === 'blocked') {
-      const blockedKey = Number(info.status_ms) || 1;
-      if (wm.lastBlockedStatusMs !== blockedKey) {
-        let blockedScreen = '';
-        try {
-          const snap = await hc.read(target, 35);
-          blockedScreen = snap?.text || '';
-        } catch {
-          blockedScreen = '';
-        }
-        const payload = buildBlockedDialogPayload({ target, info, screenText: blockedScreen, hadIncomingMessage: false });
-        const formatted = {
-          coreText: payload.text,
-          text: `${payload.text}\n\n（也可直接回复 \`!keys enter\` 放行、\`!keys down enter\` 拒绝或 \`!keys esc\` 取消。）`,
-          hasCard: true,
-          attachmentCount: 0,
-          hasRichPayload: true,
-          paths: [],
-          htmlItems: [],
-          cardSpecs: [payload.cardSpec],
-          cardFilePaths: [],
-        };
-        const delivery = await deliverUpdate({
-          formatted,
-          target,
-          roomId: route.match.roomId || '',
-          threadRootId: route.match.threadRootId,
-          title: '等待终端确认弹窗',
-          urgent: true,
-          notifyRunner,
-          richDeliverer,
-          logger,
-        });
-        await watermarkStore.write(target, { lastBlockedStatusMs: blockedKey });
-        logger(`pushed blocked-dialog approval card target=${target} mode=${delivery.mode} thread=${route.match.threadRootId}`);
-        results.push({ target, action: 'blocked_notified', mode: delivery.mode });
+      let blockedScreen = '';
+      try {
+        const snap = await hc.read(target, 35);
+        blockedScreen = snap?.text || '';
+      } catch {
+        blockedScreen = '';
       }
-      asyncStabilityMap.delete(target);
-      continue;
+      if (isPassiveBlockedStatus(info, blockedScreen)) {
+        passiveBlocked = true;
+        statusState = 'done';
+      } else {
+        const blockedKey = Number(info.status_ms) || 1;
+        if (wm.lastBlockedStatusMs !== blockedKey) {
+          const payload = buildBlockedDialogPayload({ target, info, screenText: blockedScreen, hadIncomingMessage: false });
+          const formatted = {
+            coreText: payload.text,
+            text: `${payload.text}\n\n（也可直接回复 \`!keys enter\` 放行、\`!keys down enter\` 拒绝或 \`!keys esc\` 取消。）`,
+            hasCard: true,
+            attachmentCount: 0,
+            hasRichPayload: true,
+            paths: [],
+            htmlItems: [],
+            cardSpecs: [payload.cardSpec],
+            cardFilePaths: [],
+          };
+          const delivery = await deliverUpdate({
+            formatted,
+            target,
+            roomId: route.match.roomId || '',
+            threadRootId: route.match.threadRootId,
+            title: '等待终端确认弹窗',
+            urgent: true,
+            notifyRunner,
+            richDeliverer,
+            logger,
+          });
+          await watermarkStore.write(target, { lastBlockedStatusMs: blockedKey });
+          logger(`pushed blocked-dialog approval card target=${target} mode=${delivery.mode} thread=${route.match.threadRootId}`);
+          results.push({ target, action: 'blocked_notified', mode: delivery.mode });
+        }
+        asyncStabilityMap.delete(target);
+        continue;
+      }
     }
 
     const turnAdvanced =
@@ -790,7 +799,7 @@ export async function scanBoundSessionsForAsyncWakeups({
       statusState === 'working' && Boolean(nativeAsync.transcriptPath) && !nativeAsync.settled;
     const latestReply =
       nativeAsync.reply ||
-      (asyncUnsettledWorking ? '' : extractLatestTurnReply(screenText, info.status?.msg || ''));
+      (asyncUnsettledWorking ? '' : extractLatestTurnReply(screenText, passiveBlocked ? '' : (info.status?.msg || '')));
     const asyncTranscriptPath = nativeAsync.transcriptPath || asyncKnownPath;
     const latestHash = hashText(latestReply);
     if (!latestReply || latestHash === wm.lastDeliveredReplyHash) {
@@ -1048,6 +1057,9 @@ export async function scanChildBlockedDialogs({
       blockedScreen = snap?.text || '';
     } catch {
       blockedScreen = '';
+    }
+    if (isPassiveBlockedStatus(childInfo, blockedScreen)) {
+      continue;
     }
 
     const payload = buildBlockedDialogPayload({

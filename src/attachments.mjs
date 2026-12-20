@@ -55,9 +55,19 @@ export function extractAttachmentDirectives(text) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const keptLines = [];
   const rawPaths = [];
+  let inCodeFence = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inCodeFence = !inCodeFence;
+      keptLines.push(line);
+      continue;
+    }
+    if (inCodeFence) {
+      keptLines.push(line);
+      continue;
+    }
     const m = line.match(/^\s*(?:[-*]\s*)?KYLON_ATTACH\s*[:：]\s*(.+?)\s*$/i);
     if (m) {
       let p = m[1].trim();
