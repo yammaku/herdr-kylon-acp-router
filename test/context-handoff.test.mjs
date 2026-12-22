@@ -764,6 +764,10 @@ test('!switch bare command emits native multi-field card and handleSwitchCardInt
       compiled.actions[0].input.fields[0].options.map((o) => o.value),
       ['opus', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5']
     );
+    assert.deepEqual(
+      compiled.actions[0].input.fields[1].options.map((o) => o.value),
+      ['default', 'low', 'medium', 'high', 'xhigh', 'max']
+    );
     assert.equal(compiled.actions[3].actionId, 'switch_preview');
 
     // 2. Cancel click (legacy compatibility) keeps current session untouched

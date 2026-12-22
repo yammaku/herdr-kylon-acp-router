@@ -312,6 +312,8 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
     );
     const claudeModelOptions = compiledNew.actions[1].input.fields[0].options.map((o) => o.value);
     assert.deepEqual(claudeModelOptions, ['opus', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5']);
+    const claudeEffortOptions = compiledNew.actions[1].input.fields[1].options.map((o) => o.value);
+    assert.deepEqual(claudeEffortOptions, ['default', 'low', 'medium', 'high', 'xhigh', 'max']);
 
     // 2. Submitting Antigravity modal with uppercase `Performance-chief`, `xhigh`, `bypass`, and omitted model auto-normalizes name & picks `gemini-4-neon-xhigh`
     const submitNewAgy = await harness.sendReq({

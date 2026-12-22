@@ -182,6 +182,7 @@ const DEFAULT_PROVIDER_CATALOG = {
       { value: 'low', label: 'low（快速轻思考）' },
       { value: 'medium', label: 'medium（均衡）' },
       { value: 'high', label: 'high（深度思考）' },
+      { value: 'xhigh', label: 'xhigh（超高强度）' },
       { value: 'max', label: 'max（最大思考预算）' },
     ],
   },
