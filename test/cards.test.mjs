@@ -175,6 +175,23 @@ test('parseNewArgs & buildProviderLaunchArgv translate --model, --effort, --perm
   }).argv;
   assert.deepEqual(agyCarbonClamped, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-carbon-high']);
 
+  // Claude card default uses the `opus` alias (resolving to latest Opus 5.6) while allowing explicit fallback pins
+  const claudeCardDefault = buildProviderLaunchArgv({
+    preset: presets.claude,
+    toProvider: 'claude',
+    effort: 'high',
+    useDefaultModel: true,
+  }).argv;
+  assert.deepEqual(claudeCardDefault, ['claude', '--dangerously-skip-permissions', '--model', 'opus', '--effort', 'high']);
+
+  const claudeFallback55 = buildProviderLaunchArgv({
+    preset: presets.claude,
+    toProvider: 'claude',
+    model: 'claude-opus-5-5',
+    useDefaultModel: true,
+  }).argv;
+  assert.deepEqual(claudeFallback55, ['claude', '--dangerously-skip-permissions', '--model', 'claude-opus-5-5']);
+
   // Session name auto-normalization handles iOS auto-caps, spaces, punctuation, and pure CJK
   assert.equal(normalizeSessionName('Performance-chief'), 'performance-chief');
   assert.equal(normalizeSessionName('  Performance Chief / v2  '), 'performance-chief-v2');
@@ -293,6 +310,8 @@ test('!new card, Lobby "新建 Chief" modal (0 and 2 unbound sessions), and card
       compiledNew.actions[0].input.fields.map((f) => f.fieldId),
       ['new_agy_model', 'new_agy_effort', 'new_agy_perm', 'new_agy_name']
     );
+    const claudeModelOptions = compiledNew.actions[1].input.fields[0].options.map((o) => o.value);
+    assert.deepEqual(claudeModelOptions, ['opus', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5']);
 
     // 2. Submitting Antigravity modal with uppercase `Performance-chief`, `xhigh`, `bypass`, and omitted model auto-normalizes name & picks `gemini-4-neon-xhigh`
     const submitNewAgy = await harness.sendReq({

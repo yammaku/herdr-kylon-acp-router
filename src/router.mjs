@@ -152,14 +152,19 @@ const DEFAULT_PROVIDER_CATALOG = {
     ],
   },
   claude: {
-    defaultModel: 'claude-opus-5-5',
-    defaultModelLabel: 'Claude Opus 5.5',
+    defaultModel: 'opus',
+    defaultModelLabel: 'Claude Opus 5.6 / opus',
     defaultEffort: 'high',
     models: [
       {
+        value: 'opus',
+        label: 'Claude Opus（最新 5.6，默认）',
+        description: '通过 opus 别名自动跟随最新旗舰，日常开发与深度排障首选',
+      },
+      {
         value: 'claude-opus-5-5',
-        label: 'Claude Opus 5.5（默认）',
-        description: '主力旗舰，日常开发与深度排障首选',
+        label: 'Claude Opus 5.5',
+        description: '前代旗舰备选，需要锁定 5.5 时选用',
       },
       {
         value: 'claude-fable-5-2',
