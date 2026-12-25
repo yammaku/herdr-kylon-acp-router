@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHcClient } from '../src/hc-client.mjs';
@@ -40,6 +41,19 @@ const MAX_LIVE_LEASE_MS = 15 * 60 * 1000; // 15 minutes
 const POLL_INTERVAL_MS = 4000;
 const CHILD_BLOCKED_DEBOUNCE_MS = Number(process.env.HERDR_CHILD_BLOCKED_DEBOUNCE_MS) || 20000;
 const AUTO_ATTACH_GRACE_MS = 10000; // Wait 10s so explicit `chief-thread open --from ...` wins first
+
+async function statTranscriptFile(transcriptPath) {
+  if (!transcriptPath) return null;
+  try {
+    const st = await stat(transcriptPath);
+    if (st.isFile()) {
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    }
+  } catch {
+    // Missing or unreadable transcript file
+  }
+  return null;
+}
 
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -429,8 +443,9 @@ export async function processWatchTicket(
     minTimestampMs: ticketMinTs,
     requireSettled: statusState === 'working',
     knownTranscriptPath,
-  }).catch(() => ({ reply: '', transcriptPath: null, settled: false, foundUserTurn: false }));
+  }).catch(() => ({ reply: '', transcriptPath: null, settled: false, foundUserTurn: false, latestTimestampMs: 0 }));
   let usedPromptlessFallback = false;
+  let supersededSentTurn = false;
   if (!nativeRes.reply && !nativeRes.foundUserTurn) {
     // Fallback when prompt wasn't recorded in the native transcript (e.g. swallowed by a transient
     // CLI survey, wrapped/normalized differently, or superseded by background-task / `<hc from>`
@@ -441,7 +456,44 @@ export async function processWatchTicket(
       minTimestampMs: statusState === 'working' ? ticketMinTs : 0,
       requireSettled: statusState === 'working',
       knownTranscriptPath: nativeRes.transcriptPath || knownTranscriptPath,
-    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false, foundUserTurn: false }));
+    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false, foundUserTurn: false, latestTimestampMs: 0 }));
+  } else if (
+    ticket.sentText &&
+    (Boolean(ticket.lastDeliveredText) || (nativeRes.foundUserTurn && nativeRes.settled)) &&
+    !extractDeltaAfterDelivered(nativeRes.reply || '', ticket.lastDeliveredText || '')
+  ) {
+    // While a watch ticket stays open (e.g. a background timer or long-running command keeps
+    // `status === 'working'`), a subsequent turn (`<hc from>`, `SYSTEM_MESSAGE` timer, or local
+    // terminal input) can arrive AFTER `ticket.sentText`. Because `sentText`-anchored parsing stops
+    // before the next `USER_INPUT`, probe the latest turn promptlessly so new settled replies and
+    // `KYLON_CARD` prompts are never swallowed by a stale watch ticket.
+    const latestRes = await readNativeTurnReplyWithMeta(info, {
+      minTimestampMs: ticketMinTs,
+      requireSettled: statusState === 'working',
+      knownTranscriptPath: nativeRes.transcriptPath || knownTranscriptPath,
+    }).catch(() => ({ reply: '', transcriptPath: nativeRes.transcriptPath || null, settled: false, foundUserTurn: false, latestTimestampMs: 0 }));
+    const latestText = String(latestRes.reply || '').trim();
+    const isNewerTimestamp =
+      !nativeRes.latestTimestampMs ||
+      !latestRes.latestTimestampMs ||
+      latestRes.latestTimestampMs >= nativeRes.latestTimestampMs;
+    const isDistinctFromDelivered =
+      Boolean(latestText) &&
+      latestText !== String(nativeRes.reply || '').trim() &&
+      Boolean(extractDeltaAfterDelivered(latestText, ticket.lastDeliveredText || '')) &&
+      hashText(latestText) !== ticketWm?.lastDeliveredReplyHash &&
+      Boolean(extractDeltaAfterDelivered(latestText, ticketWm?.lastDeliveredReply || ''));
+    if (isNewerTimestamp && isDistinctFromDelivered) {
+      nativeRes = latestRes;
+      supersededSentTurn = true;
+    } else if (
+      statusState === 'working' &&
+      latestRes.transcriptPath &&
+      latestRes.foundUserTurn &&
+      !latestRes.settled
+    ) {
+      nativeRes = latestRes;
+    }
   }
   let nativeReply = nativeRes.reply || '';
   let suppressedAlreadyDelivered = false;
@@ -547,6 +599,7 @@ export async function processWatchTicket(
         );
       }
     }
+    const finalTranscriptStat = await statTranscriptFile(resolvedTranscriptPath);
     await watermarkStore
       ?.markDelivered(ticket.target, {
         turn: info.turn,
@@ -555,6 +608,8 @@ export async function processWatchTicket(
         deliveredReply: fullReply || extractLatestTurnReply(screenText, info.status?.msg || ''),
         transcriptPath: resolvedTranscriptPath,
         transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+        transcriptMtimeMs: finalTranscriptStat?.mtimeMs ?? null,
+        transcriptSize: finalTranscriptStat?.size ?? null,
       })
       .catch(() => {});
     await watchStore.clear(ticket.target);
@@ -599,10 +654,15 @@ export async function processWatchTicket(
         richDeliverer,
         logger,
       });
+      const nextSentAtMs = supersededSentTurn
+        ? Math.max(Number(fresh.sentAtMs) || 0, Number(nativeRes.latestTimestampMs) || nowMs)
+        : fresh.sentAtMs;
       await watchStore.write(ticket.target, {
         ...fresh,
+        ...(supersededSentTurn ? { sentText: '', sentAtMs: nextSentAtMs } : {}),
         lastDeliveredText: fullReply,
       });
+      const progressTranscriptStat = await statTranscriptFile(resolvedTranscriptPath);
       await watermarkStore
         ?.markDelivered(ticket.target, {
           turn: info.turn,
@@ -611,6 +671,8 @@ export async function processWatchTicket(
           deliveredReply: fullReply,
           transcriptPath: resolvedTranscriptPath,
           transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+          transcriptMtimeMs: progressTranscriptStat?.mtimeMs ?? null,
+          transcriptSize: progressTranscriptStat?.size ?? null,
         })
         .catch(() => {});
       stabilityMap.delete(ticket.target);
@@ -688,6 +750,7 @@ export async function scanBoundSessionsForAsyncWakeups({
         transcriptPath: null,
       }));
       const latestReply = nativeSeed.reply || extractLatestTurnReply(screenText, info.status?.msg || '');
+      const seedTranscriptStat = await statTranscriptFile(nativeSeed.transcriptPath || '');
       await watermarkStore.markDelivered(target, {
         turn: info.turn,
         statusMs: info.status_ms,
@@ -695,6 +758,8 @@ export async function scanBoundSessionsForAsyncWakeups({
         deliveredReply: latestReply,
         transcriptPath: nativeSeed.transcriptPath || '',
         transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+        transcriptMtimeMs: seedTranscriptStat?.mtimeMs ?? null,
+        transcriptSize: seedTranscriptStat?.size ?? null,
       });
       logger(`seeded async watermark target=${target} turn=${info.turn ?? '?'}`);
       results.push({ target, action: 'seeded' });
@@ -772,7 +837,31 @@ export async function scanBoundSessionsForAsyncWakeups({
       typeof wm.lastDeliveredStatusMs === 'number' &&
       info.status_ms > wm.lastDeliveredStatusMs;
 
-    if (!turnAdvanced && !statusMsAdvanced) {
+    const asyncKnownPath = getKnownTranscriptPath(wm, info);
+    let transcriptStat = null;
+    let transcriptAdvanced = false;
+    if (!turnAdvanced && !statusMsAdvanced && asyncKnownPath) {
+      transcriptStat = await statTranscriptFile(asyncKnownPath);
+      if (transcriptStat) {
+        if (
+          typeof wm.lastDeliveredTranscriptMtimeMs === 'number' &&
+          typeof wm.lastDeliveredTranscriptSize === 'number'
+        ) {
+          transcriptAdvanced =
+            transcriptStat.mtimeMs > wm.lastDeliveredTranscriptMtimeMs ||
+            transcriptStat.size !== wm.lastDeliveredTranscriptSize;
+        } else {
+          const wmUpdatedMs = wm.updatedAt ? Date.parse(wm.updatedAt) : 0;
+          transcriptAdvanced = !wmUpdatedMs || transcriptStat.mtimeMs > wmUpdatedMs - 2000;
+        }
+      }
+    }
+
+    // When a CLI keeps `status === 'working'` continuously due to a background timer/command,
+    // `hc` never bumps `turn` or `status_ms`. Check transcript growth (fast stat) or, if no
+    // transcript path is cached yet, probe the live working session directly.
+    const workingWithoutCachedTranscript = statusState === 'working' && !asyncKnownPath;
+    if (!turnAdvanced && !statusMsAdvanced && !transcriptAdvanced && !workingWithoutCachedTranscript) {
       continue;
     }
 
@@ -790,26 +879,44 @@ export async function scanBoundSessionsForAsyncWakeups({
       continue;
     }
 
-    const asyncKnownPath = getKnownTranscriptPath(wm, info);
     const nativeAsync = await readNativeTurnReplyWithMeta(info, {
       requireSettled: statusState === 'working',
       knownTranscriptPath: asyncKnownPath,
-    }).catch(() => ({ reply: '', transcriptPath: null, settled: false }));
+    }).catch(() => ({ reply: '', transcriptPath: null, settled: false, latestTimestampMs: 0 }));
     const asyncUnsettledWorking =
       statusState === 'working' && Boolean(nativeAsync.transcriptPath) && !nativeAsync.settled;
     const latestReply =
       nativeAsync.reply ||
       (asyncUnsettledWorking ? '' : extractLatestTurnReply(screenText, passiveBlocked ? '' : (info.status?.msg || '')));
     const asyncTranscriptPath = nativeAsync.transcriptPath || asyncKnownPath;
+    const latestTranscriptStat =
+      asyncTranscriptPath === asyncKnownPath && transcriptStat
+        ? transcriptStat
+        : await statTranscriptFile(asyncTranscriptPath);
     const latestHash = hashText(latestReply);
     if (!latestReply || latestHash === wm.lastDeliveredReplyHash) {
-      // No new prose yet (e.g. silent status update): advance watermark if idle so we don't re-read endlessly
+      // No new prose yet (e.g. silent status update or background tool log): advance watermark so we don't re-read endlessly
       if (statusState !== 'working') {
         await watermarkStore.markDelivered(target, {
           turn: info.turn,
           statusMs: info.status_ms,
           screenText,
           deliveredReply: wm.lastDeliveredReply || '',
+          transcriptPath: asyncTranscriptPath,
+          transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+          transcriptMtimeMs: latestTranscriptStat?.mtimeMs ?? null,
+          transcriptSize: latestTranscriptStat?.size ?? null,
+        });
+      } else if (!asyncUnsettledWorking && latestTranscriptStat && (transcriptAdvanced || !asyncKnownPath)) {
+        await watermarkStore.write(target, {
+          ...(asyncTranscriptPath
+            ? {
+                transcriptPath: asyncTranscriptPath,
+                ...(typeof info.created_ms === 'number' ? { transcriptCreatedMs: info.created_ms } : {}),
+              }
+            : {}),
+          lastDeliveredTranscriptMtimeMs: latestTranscriptStat.mtimeMs,
+          lastDeliveredTranscriptSize: latestTranscriptStat.size,
         });
       }
       asyncStabilityMap.delete(target);
@@ -824,6 +931,15 @@ export async function scanBoundSessionsForAsyncWakeups({
           statusMs: info.status_ms,
           screenText,
           deliveredReply: latestReply,
+          transcriptPath: asyncTranscriptPath,
+          transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+          transcriptMtimeMs: latestTranscriptStat?.mtimeMs ?? null,
+          transcriptSize: latestTranscriptStat?.size ?? null,
+        });
+      } else if (latestTranscriptStat) {
+        await watermarkStore.write(target, {
+          lastDeliveredTranscriptMtimeMs: latestTranscriptStat.mtimeMs,
+          lastDeliveredTranscriptSize: latestTranscriptStat.size,
         });
       }
       asyncStabilityMap.delete(target);
@@ -906,6 +1022,7 @@ export async function scanBoundSessionsForAsyncWakeups({
       });
     }
 
+    const deliveredTranscriptStat = await statTranscriptFile(asyncTranscriptPath);
     await watermarkStore.markDelivered(target, {
       turn: info.turn,
       statusMs: info.status_ms,
@@ -913,6 +1030,8 @@ export async function scanBoundSessionsForAsyncWakeups({
       deliveredReply: latestReply,
       transcriptPath: asyncTranscriptPath,
       transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+      transcriptMtimeMs: deliveredTranscriptStat?.mtimeMs ?? null,
+      transcriptSize: deliveredTranscriptStat?.size ?? null,
       resumeMeta: captureResumeMeta({
         info,
         transcriptPath: asyncTranscriptPath,

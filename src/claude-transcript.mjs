@@ -436,11 +436,10 @@ export async function resolveClaudeTranscriptPath(
 }
 
 /**
- * Read the complete, unwrapped, sidebar-free reply for a Claude Code session directly
- * from its local JSONL transcript. Returns empty string if unavailable so callers fall back
- * cleanly to `hc read`.
+ * Read the complete, unwrapped, sidebar-free reply and turn metadata for a Claude Code
+ * session directly from its local JSONL transcript.
  */
-export async function readClaudeTurnReply(
+export async function readClaudeTurnReplyWithMeta(
   info,
   {
     sentText = '',
@@ -450,26 +449,47 @@ export async function readClaudeTurnReply(
     sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT,
   } = {}
 ) {
-  if (!isClaudeCodeSession(info)) return '';
+  if (!isClaudeCodeSession(info)) {
+    return { provider: 'claude', reply: '', transcriptPath: null, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+  }
   const transcriptPath = await resolveClaudeTranscriptPath(info, {
     sentText,
     projectsRoot,
     sessionsRoot,
   });
-  if (!transcriptPath) return '';
+  if (!transcriptPath) {
+    return { provider: 'claude', reply: '', transcriptPath: null, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+  }
 
   // Try 512 KiB tail first (fast <3ms); expand up to 16 MiB when a turn reads multiple base64 screenshots
   for (const windowBytes of [512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024]) {
     try {
       const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
       const parsed = parseClaudeTranscriptTail(text, { sentText, minTimestampMs, requireSettled });
-      if (parsed.foundUserTurn && parsed.reply) {
-        return parsed.reply;
+      if (parsed.foundUserTurn) {
+        return {
+          provider: 'claude',
+          reply: parsed.reply || '',
+          transcriptPath,
+          settled: Boolean(parsed.settled),
+          foundUserTurn: true,
+          latestTimestampMs: Number(parsed.latestTimestampMs) || 0,
+        };
       }
       if (!truncated) break;
     } catch {
-      return '';
+      return { provider: 'claude', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
     }
   }
-  return '';
+  return { provider: 'claude', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+}
+
+/**
+ * Read the complete, unwrapped, sidebar-free reply for a Claude Code session directly
+ * from its local JSONL transcript. Returns empty string if unavailable so callers fall back
+ * cleanly to `hc read`.
+ */
+export async function readClaudeTurnReply(info, options = {}) {
+  const res = await readClaudeTurnReplyWithMeta(info, options);
+  return res.reply || '';
 }

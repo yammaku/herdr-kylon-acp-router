@@ -1,7 +1,7 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readClaudeTurnReply, resolveClaudeTranscriptPath } from './claude-transcript.mjs';
+import { readClaudeTurnReplyWithMeta } from './claude-transcript.mjs';
 import {
   detectProviderFromInfo,
   extractAgySessionId,
@@ -522,14 +522,15 @@ export async function readAgyTurnReplyWithMeta(
             transcriptPath,
             settled: parsed.settled,
             foundUserTurn: true,
+            latestTimestampMs: Number(parsed.latestTimestampMs) || 0,
           };
         }
         if (!truncated) break;
       } catch {
-        return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false };
+        return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
       }
     }
-    return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false };
+    return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
   };
 
   let res = await readOnce();
@@ -901,14 +902,15 @@ export async function readCodexTurnReplyWithMeta(
             transcriptPath,
             settled: parsed.settled,
             foundUserTurn: true,
+            latestTimestampMs: Number(parsed.latestTimestampMs) || 0,
           };
         }
         if (!truncated) break;
       } catch {
-        return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false };
+        return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
       }
     }
-    return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false };
+    return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
   };
 
   let res = await readOnce();
@@ -940,21 +942,20 @@ export async function readNativeTurnReplyWithMeta(info, options = {}) {
   const provider = detectProviderFromInfo(info);
 
   if (provider === 'claude') {
-    const reply = await readClaudeTurnReply(info, {
+    return readClaudeTurnReplyWithMeta(info, {
       sentText: options.sentText || '',
       minTimestampMs: options.minTimestampMs || 0,
       requireSettled: Boolean(options.requireSettled),
       ...(options.claudeProjectsRoot ? { projectsRoot: options.claudeProjectsRoot } : {}),
       ...(options.claudeSessionsRoot ? { sessionsRoot: options.claudeSessionsRoot } : {}),
-    }).catch(() => '');
-    const transcriptPath = reply
-      ? await resolveClaudeTranscriptPath(info, {
-          sentText: options.sentText || '',
-          ...(options.claudeProjectsRoot ? { projectsRoot: options.claudeProjectsRoot } : {}),
-          ...(options.claudeSessionsRoot ? { sessionsRoot: options.claudeSessionsRoot } : {}),
-        }).catch(() => null)
-      : null;
-    return { provider: 'claude', reply: reply || '', transcriptPath, settled: Boolean(reply), foundUserTurn: Boolean(reply) };
+    }).catch(() => ({
+      provider: 'claude',
+      reply: '',
+      transcriptPath: null,
+      settled: false,
+      foundUserTurn: false,
+      latestTimestampMs: 0,
+    }));
   }
 
   if (provider === 'agy') {

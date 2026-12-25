@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,9 +92,24 @@ export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
         deliveredReply = '',
         transcriptPath = '',
         transcriptCreatedMs = null,
+        transcriptMtimeMs = null,
+        transcriptSize = null,
         resumeMeta = null,
       } = {}
     ) {
+      let resolvedMtimeMs = transcriptMtimeMs;
+      let resolvedSize = transcriptSize;
+      if (transcriptPath && (resolvedMtimeMs == null || resolvedSize == null)) {
+        try {
+          const st = await stat(String(transcriptPath));
+          if (st.isFile()) {
+            if (resolvedMtimeMs == null) resolvedMtimeMs = st.mtimeMs;
+            if (resolvedSize == null) resolvedSize = st.size;
+          }
+        } catch {
+          // Ignore missing/mock transcript paths
+        }
+      }
       return this.write(target, {
         inLiveAcpTurn: false,
         acpPid: null,
@@ -106,6 +121,12 @@ export function createWatermarkStore(baseDir = DEFAULT_WATERMARK_DIR) {
               transcriptPath: String(transcriptPath),
               ...(typeof transcriptCreatedMs === 'number' ? { transcriptCreatedMs } : {}),
             }
+          : {}),
+        ...(typeof resolvedMtimeMs === 'number' && Number.isFinite(resolvedMtimeMs)
+          ? { lastDeliveredTranscriptMtimeMs: resolvedMtimeMs }
+          : {}),
+        ...(typeof resolvedSize === 'number' && Number.isFinite(resolvedSize)
+          ? { lastDeliveredTranscriptSize: resolvedSize }
           : {}),
         ...(resumeMeta && typeof resumeMeta === 'object' ? { resumeMeta } : {}),
         lastDeliveredReply: String(deliveredReply || '').slice(-4000),

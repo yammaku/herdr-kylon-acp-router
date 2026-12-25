@@ -3610,3 +3610,354 @@ test('extractRichUiDirectives joins wrapped KYLON_HTML paths with trailing pipe 
   assert.match(rich.cleanedText, /KYLON_HTML: \/tmp\/inside-fence-/);
   assert.match(rich.cleanedText, /ignored\.html \| 不应解析/);
 });
+
+test('processWatchTicket delivers subsequent <hc from> KYLON_CARD turn and later timer turns while background_subagent ticket stays working', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watchd-superseded-'));
+  try {
+    const transcriptPath = join(dir, 'transcript_full.jsonl');
+    const sentPrompt = '稳妥一点，还是按原计划 23:01 准点推 rc320。 MacBook Pro 那边我已经跟他说了，已经清了。';
+    const initialReply = '明白，保持原计划 `23:01`（UTC `05:01`）准点自动唤醒推 `rc320`，后续步骤一气呵成跑完后向你汇报。';
+    const cardReply = [
+      '发版前补一条刚核实出来的事实，Mac `rc109` 需要你知情后补确认一句我再切：',
+      '',
+      'KYLON_CARD_BEGIN',
+      '{"question":"知悉 Mac rc109 为 Schema 11→12 单程升级后，怎么安排？","options":[{"label":"照原计划全推","description":"出问题往前热修 rc110"},{"label":"只推 Web rc320","description":"Mac 先按住"}],"submitLabel":"确认"}',
+      'KYLON_CARD_END',
+    ].join('\n');
+    const timerReply = '已于 `23:01` 准点推送 `loafboard-web-v0.1.0-rc320`，正在后台盯守 CI 部署。';
+
+    const baseLines = [
+      JSON.stringify({
+        step_index: 5982,
+        type: 'USER_INPUT',
+        created_at: '2026-12-25T04:26:39Z',
+        content: `<USER_REQUEST>\n${sentPrompt}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        step_index: 5983,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:26:45Z',
+        content: initialReply,
+      }),
+    ];
+    await writeFile(transcriptPath, baseLines.join('\n') + '\n', 'utf8');
+
+    const watchStore = createWatchStore(join(dir, 'watches'));
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    await watermarkStore.markDelivered('backend-chief', {
+      turn: 371,
+      statusMs: 1798168979088,
+      deliveredReply: initialReply,
+      transcriptPath,
+      transcriptCreatedMs: 1797649699633,
+    });
+    const sentAtMs = Date.parse('2026-12-25T04:26:38Z');
+    await watchStore.write('backend-chief', {
+      hcBin: 'mock-hc',
+      target: 'backend-chief',
+      roomId: 'room_loaf',
+      threadRootId: 'thr_backend',
+      beforeText: initialReply,
+      sentText: sentPrompt,
+      sentAtMs,
+      lastDeliveredText: initialReply,
+      expectedTurn: 371,
+      readHistoryLines: 200,
+      reason: 'background_subagent',
+      createdAt: new Date().toISOString(),
+    });
+
+    const richDelivered = [];
+    const plainDelivered = [];
+    let screenText = `${initialReply}\n> \n● [21:57:00] 1h 4m timer running\n? for shortcuts`;
+    const mockHc = {
+      async get() {
+        return {
+          address: 't15t',
+          name: 'backend-chief',
+          state: 'live',
+          turn: 371,
+          created_ms: 1797649699633,
+          status: { app: 'antigravity', state: 'working' },
+          status_ms: 1798168979088,
+          cwd: '/Volumes/Dev/code/Eva',
+        };
+      },
+      async read() {
+        return { text: screenText };
+      },
+    };
+    const stabilityMap = new Map();
+    const runTick = async () => {
+      const fresh = await watchStore.read('backend-chief');
+      return processWatchTicket(fresh, {
+        watchStore,
+        watermarkStore,
+        stabilityMap,
+        hcClientFactory: () => mockHc,
+        notifyRunner: async (args) => {
+          plainDelivered.push(args);
+          return { ok: true };
+        },
+        richDeliverer: async (opts) => {
+          richDelivered.push(opts);
+          return { delivered: true, eventId: `ev_${richDelivered.length}` };
+        },
+        logger: () => {},
+      });
+    };
+
+    // 1. Mid-tool <hc from> turn must NOT leak
+    const midToolLines = [
+      ...baseLines,
+      JSON.stringify({
+        step_index: 5984,
+        type: 'USER_INPUT',
+        created_at: '2026-12-25T04:41:48Z',
+        content: '<USER_REQUEST>\n<hc from="t1cv creative-chief">Mac rc109 单程升级</hc>\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 5985,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:41:49Z',
+        content: '正在核实代码…',
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({
+        step_index: 5986,
+        type: 'GENERIC',
+        created_at: '2026-12-25T04:41:57Z',
+        content: 'checked',
+      }),
+    ];
+    await writeFile(transcriptPath, midToolLines.join('\n') + '\n', 'utf8');
+    for (let i = 0; i < 4; i++) {
+      await runTick();
+    }
+    assert.equal(richDelivered.length, 0);
+    assert.equal(plainDelivered.length, 0);
+
+    // 2. Settled KYLON_CARD turn delivers via richDeliverer after 2 stable ticks and clears stale sentText
+    const cardLines = [
+      ...midToolLines,
+      JSON.stringify({
+        step_index: 5990,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:42:15Z',
+        content: cardReply,
+      }),
+    ];
+    await writeFile(transcriptPath, cardLines.join('\n') + '\n', 'utf8');
+    screenText = `${cardReply}\n> \n● [21:57:00] 1h 4m timer running\n? for shortcuts`;
+
+    await runTick();
+    assert.equal(richDelivered.length, 0);
+    const cardRes = await runTick();
+    assert.equal(cardRes.action, 'progress_delivered');
+    assert.equal(cardRes.hasCard, true);
+    assert.equal(richDelivered.length, 1);
+    assert.equal(richDelivered[0].cardSpecs.length, 1);
+    assert.match(richDelivered[0].cardSpecs[0].question, /Schema 11→12/);
+    const updatedTicket = await watchStore.read('backend-chief');
+    assert.equal(updatedTicket.sentText, '');
+
+    // 3. Subsequent ticks with no new turn must NOT re-deliver the old sentText reply or duplicate the card
+    for (let i = 0; i < 4; i++) {
+      await runTick();
+    }
+    assert.equal(richDelivered.length, 1);
+    assert.equal(plainDelivered.length, 0);
+
+    // 4. A third turn (SYSTEM_MESSAGE timer at 23:01) settles while still working -> delivered cleanly
+    const timerLines = [
+      ...cardLines,
+      JSON.stringify({
+        step_index: 5995,
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-25T05:01:20Z',
+        content: 'Timer fired: 23:01 push rc320',
+      }),
+      JSON.stringify({
+        step_index: 6007,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T05:02:17Z',
+        content: timerReply,
+      }),
+    ];
+    await writeFile(transcriptPath, timerLines.join('\n') + '\n', 'utf8');
+    screenText = `${timerReply}\n> \n● [23:02:12] gh run watch 51728698600 running\n? for shortcuts`;
+
+    for (let i = 0; i < 3; i++) {
+      await runTick();
+    }
+    assert.equal(plainDelivered.length, 1);
+    assert.match(plainDelivered[0][1], /loafboard-web-v0\.1\.0-rc320/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('scanBoundSessionsForAsyncWakeups catches new settled turns and KYLON_CARD via transcript growth even when hc stays working with frozen turn and status_ms', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-async-frozen-working-'));
+  try {
+    const transcriptPath = join(dir, 'transcript_full.jsonl');
+    const oldReply = '明白，保持原计划 23:01 准点推 rc320。';
+    const cardReply = [
+      'Mac rc109 单程升级需你确认。',
+      'KYLON_CARD_BEGIN',
+      '{"question":"Mac rc109 怎么安排？","options":["照原计划全推","先按住 Mac"],"submitLabel":"确认"}',
+      'KYLON_CARD_END',
+    ].join('\n');
+
+    const lines1 = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: '2026-12-25T04:26:39Z',
+        content: '<USER_REQUEST>\n稳妥一点\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:26:45Z',
+        content: oldReply,
+      }),
+    ];
+    await writeFile(transcriptPath, lines1.join('\n') + '\n', 'utf8');
+
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    await watermarkStore.markDelivered('backend-chief', {
+      turn: 371,
+      statusMs: 1798168979088,
+      deliveredReply: oldReply,
+      transcriptPath,
+      transcriptCreatedMs: 1797649699633,
+    });
+
+    const config = {
+      hcBin: 'mock-hc',
+      readHistoryLines: 200,
+      projects: [{ roomId: 'room_loaf', roomName: 'loaf-coding', repoPath: '/Volumes/Dev/code/Eva' }],
+      routes: [{ id: 'r_be', match: { roomId: 'room_loaf', threadRootId: 'thr_be' }, target: 'backend-chief' }],
+    };
+
+    let readCount = 0;
+    let screenText = `${oldReply}\n> \n● [21:57:00] 1h 4m timer running\n? for shortcuts`;
+    const mockHcFactory = () => ({
+      async get() {
+        return {
+          address: 't15t',
+          name: 'backend-chief',
+          state: 'live',
+          turn: 371,
+          created_ms: 1797649699633,
+          status: { app: 'antigravity', state: 'working' },
+          status_ms: 1798168979088,
+          cwd: '/Volumes/Dev/code/Eva',
+        };
+      },
+      async read() {
+        readCount++;
+        return { text: screenText };
+      },
+    });
+
+    const richDelivered = [];
+    const asyncStabilityMap = new Map();
+    const runScan = () =>
+      scanBoundSessionsForAsyncWakeups({
+        config,
+        watermarkStore,
+        asyncStabilityMap,
+        hcClientFactory: mockHcFactory,
+        notifyRunner: async () => ({ ok: true }),
+        richDeliverer: async (opts) => {
+          richDelivered.push(opts);
+          return { delivered: true, eventId: `ev_${richDelivered.length}` };
+        },
+        logger: () => {},
+      });
+
+    // 1. Unchanged transcript -> fast-path skip with zero hc.read calls
+    assert.deepEqual(await runScan(), []);
+    assert.equal(readCount, 0);
+
+    // 2. Non-prose metadata append -> checked once, no delivery, watermark file stat cached so next tick skips hc.read
+    const lines2 = [
+      ...lines1,
+      JSON.stringify({
+        step_index: 3,
+        type: 'CHECKPOINT',
+        created_at: '2026-12-25T04:35:00Z',
+        content: 'checkpoint',
+      }),
+    ];
+    await writeFile(transcriptPath, lines2.join('\n') + '\n', 'utf8');
+    await runScan();
+    assert.equal(richDelivered.length, 0);
+    const readsAfterMeta = readCount;
+    assert.equal(readsAfterMeta, 1);
+    await runScan();
+    assert.equal(readCount, readsAfterMeta);
+
+    // 2b. Mid-tool unsettled append must NOT deliver or leak prose
+    const lines2b = [
+      ...lines2,
+      JSON.stringify({
+        step_index: 4,
+        type: 'USER_INPUT',
+        created_at: '2026-12-25T04:41:48Z',
+        content: '<USER_REQUEST>\n<hc from="t1cv creative-chief">Mac rc109</hc>\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:41:49Z',
+        content: '正在核实中…',
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'GENERIC',
+        created_at: '2026-12-25T04:41:55Z',
+        content: 'tool output',
+      }),
+    ];
+    await writeFile(transcriptPath, lines2b.join('\n') + '\n', 'utf8');
+    await runScan();
+    await runScan();
+    assert.equal(richDelivered.length, 0);
+
+    // 3. New settled turn with KYLON_CARD -> delivered cleanly after 2 stable ticks despite frozen turn=371 & status_ms
+    const lines3 = [
+      ...lines2b,
+      JSON.stringify({
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T04:42:15Z',
+        content: cardReply,
+      }),
+    ];
+    await writeFile(transcriptPath, lines3.join('\n') + '\n', 'utf8');
+    screenText = `${cardReply}\n> \n● [21:57:00] 1h 4m timer running\n? for shortcuts`;
+
+    const r1 = await runScan();
+    assert.equal(r1[0].action, 'stabilizing');
+    assert.equal(richDelivered.length, 0);
+
+    const r2 = await runScan();
+    assert.equal(r2[0].action, 'async_delivered');
+    assert.equal(r2[0].hasCard, true);
+    assert.equal(richDelivered.length, 1);
+    assert.equal(richDelivered[0].cardSpecs.length, 1);
+    assert.match(richDelivered[0].cardSpecs[0].question, /Mac rc109/);
+
+    // 4. Subsequent tick with unchanged transcript skips hc.read cleanly and never duplicates
+    const readsAfterDeliver = readCount;
+    assert.deepEqual(await runScan(), []);
+    assert.equal(readCount, readsAfterDeliver);
+    assert.equal(richDelivered.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
