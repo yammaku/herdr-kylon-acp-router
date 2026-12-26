@@ -20,6 +20,10 @@ import {
   downloadAndStageInboundAttachments,
   appendInboundAttachmentsNote,
 } from './attachments.mjs';
+import {
+  fetchInboundMessageContext,
+  appendInboundContextNote,
+} from './message-context.mjs';
 import { rewriteLocalFileLinks } from './local-file-links.mjs';
 import { extractRichUiDirectives, publishRichUi } from './ui-cards.mjs';
 import {
@@ -71,6 +75,7 @@ export function createAcpServer({
   attachmentUploader = uploadAndAttachFiles,
   localFileUploader = uploadLocalFiles,
   inboundAttachmentStager = downloadAndStageInboundAttachments,
+  inboundContextFetcher = fetchInboundMessageContext,
   richUiPublisher = publishRichUi,
   asyncDeliveryStore = createAsyncDeliveryStore(),
   asyncDeliveryExec = undefined,
@@ -239,8 +244,8 @@ export function createAcpServer({
         const config = await loadConfig(configPath);
         const hc = hcClientFactory(config.hcBin);
         const rawText = flattenPromptBlocks(params?.prompt);
-        const parsed = parseIncomingPrompt(rawText);
-        logger(`prompt parsed ws=${parsed.workspaceId} room=${parsed.roomId} thread=${parsed.threadRootId} trigger=${parsed.triggerMessageId} authorType=${parsed.authorType} ctxKeys=${JSON.stringify(parsed.ctxKeys)}`);
+        let parsed = parseIncomingPrompt(rawText);
+        logger(`prompt parsed ws=${parsed.workspaceId} room=${parsed.roomId} thread=${parsed.threadRootId} trigger=${parsed.triggerMessageId} authorType=${parsed.authorType} ctxKeys=${JSON.stringify(parsed.ctxKeys)} sections=${JSON.stringify(parsed.ctxSections || [])}`);
 
         // Idempotency guard against duplicate trigger delivery
         if (rememberTrigger(parsed.triggerMessageId)) {
@@ -315,15 +320,6 @@ export function createAcpServer({
           return;
         }
 
-        const cleanUserText = stripLeadingMentions(parsed.userText, config.stripMentions);
-        const hasInboundAttachments = Array.isArray(parsed.attachments) && parsed.attachments.length > 0;
-
-        if (!cleanUserText && !hasInboundAttachments) {
-          emitAgentMessage(sessionId, '收到空消息，未转发给本机 Chief。');
-          sendResult(id, { stopReason: 'end_turn' });
-          return;
-        }
-
         const feedback = config.statusReactions
           ? feedbackFactory({
               kylonBin: config.kylonBin,
@@ -334,6 +330,61 @@ export function createAcpServer({
               logger,
             })
           : null;
+
+        const cleanUserText = stripLeadingMentions(parsed.userText, config.stripMentions);
+        let inboundAttachments = Array.isArray(parsed.attachments) ? parsed.attachments : [];
+        let inboundAnnotations = [];
+        let fetchedInboundContext = false;
+        const hasPromptAnnotations = Boolean(parsed.promptAnnotations);
+        const hasQuotedMessage = Boolean(parsed.quotedMessage);
+        const isCardSubmission = /^\s*(?:UI card summary:|Interaction:)/i.test(cleanUserText);
+
+        // If the visible message body is empty after stripping @mentions (e.g. `@Coding Chief`
+        // sent with Kylon native annotations attached), inspect the trigger message before
+        // rejecting it as empty.
+        if (
+          !cleanUserText &&
+          inboundAttachments.length === 0 &&
+          !hasPromptAnnotations &&
+          !hasQuotedMessage &&
+          parsed.isKylonEnvelope &&
+          parsed.workspaceId &&
+          parsed.roomId
+        ) {
+          fetchedInboundContext = true;
+          const extraCtx = await inboundContextFetcher({
+            ctx: parsed,
+            kylonBin: config.kylonBin,
+            feedback,
+            allowResolveMissingId: true,
+            allowCliFallback: true,
+            logger,
+          });
+          if (extraCtx?.messageId && !parsed.triggerMessageId) {
+            if (rememberTrigger(extraCtx.messageId)) {
+              logger(`Skipping duplicate resolved trigger message ${extraCtx.messageId}`);
+              emitAgentMessage(sessionId, 'NO_REPLY');
+              sendResult(id, { stopReason: 'end_turn' });
+              return;
+            }
+            parsed = { ...parsed, triggerMessageId: extraCtx.messageId };
+          }
+          if (Array.isArray(extraCtx?.annotations) && extraCtx.annotations.length > 0) {
+            inboundAnnotations = extraCtx.annotations;
+          }
+          if (Array.isArray(extraCtx?.attachments) && extraCtx.attachments.length > 0) {
+            inboundAttachments = extraCtx.attachments;
+          }
+        }
+
+        const hasInboundAttachmentsInit = inboundAttachments.length > 0;
+        const hasInboundAnnotationsInit = inboundAnnotations.length > 0 || hasPromptAnnotations;
+
+        if (!cleanUserText && !hasInboundAttachmentsInit && !hasInboundAnnotationsInit && !hasQuotedMessage) {
+          emitAgentMessage(sessionId, '收到空消息，未转发给本机 Chief。');
+          sendResult(id, { stopReason: 'end_turn' });
+          return;
+        }
 
         // Handle `!new` form card & Project Lobby provider-modal submissions before lobby/shortcuts
         const newSessionCardReply = await handleNewSessionCardInteraction(cleanUserText, {
@@ -597,12 +648,45 @@ export function createAcpServer({
           return;
         }
 
-        // Download & stage any inbound Kylon attachments via `hc put` before forwarding to Chief.
+        // For normal routed human messages with non-empty text, also check the trigger message
+        // via fast REST so native Kylon annotations attached alongside a comment are never dropped.
+        if (
+          !fetchedInboundContext &&
+          !hasPromptAnnotations &&
+          !isCardSubmission &&
+          parsed.isKylonEnvelope &&
+          parsed.workspaceId &&
+          parsed.roomId &&
+          parsed.triggerMessageId
+        ) {
+          fetchedInboundContext = true;
+          const extraCtx = await inboundContextFetcher({
+            ctx: parsed,
+            kylonBin: config.kylonBin,
+            feedback,
+            allowResolveMissingId: false,
+            allowCliFallback: false,
+            logger,
+          });
+          if (Array.isArray(extraCtx?.annotations) && extraCtx.annotations.length > 0) {
+            inboundAnnotations = extraCtx.annotations;
+          }
+          if (inboundAttachments.length === 0 && Array.isArray(extraCtx?.attachments) && extraCtx.attachments.length > 0) {
+            inboundAttachments = extraCtx.attachments;
+          }
+        }
+
+        // Merge any Kylon native annotations / quoted message context, then download & stage
+        // inbound Kylon attachments via `hc put` before forwarding to Chief.
         // If the target session rebooted (`stopped_by_restart` or bare shell), recover it FIRST so
         // `hc put` stages attachments into the fresh live terminal slot.
-        let promptForChief = effectiveUserText;
+        let promptForChief = appendInboundContextNote(effectiveUserText, {
+          annotations: inboundAnnotations,
+          promptAnnotations: parsed.promptAnnotations,
+          quotedMessage: parsed.quotedMessage,
+        });
         const inboundWarnings = [];
-        if (hasInboundAttachments) {
+        if (inboundAttachments.length > 0) {
           if (typeof hc.get === 'function') {
             try {
               const preInfo = await hc.get(route.target);
@@ -631,7 +715,7 @@ export function createAcpServer({
             }
           }
           const { staged, warnings } = await inboundAttachmentStager({
-            attachments: parsed.attachments,
+            attachments: inboundAttachments,
             target: route.target,
             ctx: parsed,
             kylonBin: config.kylonBin,
@@ -639,7 +723,7 @@ export function createAcpServer({
             logger,
           });
           inboundWarnings.push(...warnings);
-          promptForChief = appendInboundAttachmentsNote(effectiveUserText, staged);
+          promptForChief = appendInboundAttachmentsNote(promptForChief, staged);
         }
 
         const result = await forwardToChief({

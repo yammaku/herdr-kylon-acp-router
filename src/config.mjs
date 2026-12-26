@@ -12,6 +12,7 @@ export async function loadConfig(configPath = process.env.HERDR_ACP_CONFIG || DE
     configPath,
     hcBin: process.env.HERDR_HC_BIN || parsed.hcBin || 'hc',
     kylonBin: process.env.KYLON_BIN || parsed.kylonBin || 'kylon',
+    herdrAppBin: parsed.herdrAppBin === false ? false : (process.env.HERDR_APP_BIN || parsed.herdrAppBin || undefined),
     defaultMode: parsed.defaultMode || 'reply',
     waitChunkSeconds: Number(parsed.waitChunkSeconds) > 0 ? Number(parsed.waitChunkSeconds) : 90,
     maxWaitRounds: Number(parsed.maxWaitRounds) > 0 ? Number(parsed.maxWaitRounds) : 6,

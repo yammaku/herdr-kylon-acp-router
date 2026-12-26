@@ -67,6 +67,58 @@ export function parseInboundAttachments(rawPrompt) {
   return attachments;
 }
 
+function findLastStandaloneHeader(text, header) {
+  const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${escaped}[ \\t]*$`, 'gm');
+  let lastIdx = -1;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    lastIdx = m.index;
+  }
+  return lastIdx !== -1 ? lastIdx : text.lastIndexOf(header);
+}
+
+function findCurrentUserRequestIndex(text) {
+  const withAuthorRe = /^\[User Request\][ \t]*\r?\nAuthor:/gm;
+  let lastWithAuthor = -1;
+  let m;
+  while ((m = withAuthorRe.exec(text)) !== null) {
+    lastWithAuthor = m.index;
+  }
+  if (lastWithAuthor !== -1) return lastWithAuthor;
+  return findLastStandaloneHeader(text, '[User Request]');
+}
+
+/**
+ * Extract the body of a standalone top-level `[Header]` section inside `sectionText`
+ * (stopping at the next standalone `[Other Section]` line).
+ */
+export function extractBracketedSection(sectionText, headerNames) {
+  const text = String(sectionText || '');
+  const names = Array.isArray(headerNames) ? headerNames : [headerNames];
+  let bestIdx = -1;
+  let bestHeaderLen = 0;
+
+  for (const name of names) {
+    if (!name) continue;
+    const escaped = `[${name}]`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^${escaped}[ \\t]*$`, 'gm');
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index >= bestIdx) {
+        bestIdx = m.index;
+        bestHeaderLen = m[0].length;
+      }
+    }
+  }
+
+  if (bestIdx === -1) return null;
+  const after = text.slice(bestIdx + bestHeaderLen).replace(/^\r?\n/, '');
+  const nextSection = after.search(/\r?\n\[[A-Z][^\]\r\n]{1,60}\][ \t]*(?:\r?\n|$)/);
+  const body = (nextSection !== -1 ? after.slice(0, nextSection) : after).trim();
+  return body || null;
+}
+
 /**
  * Parse Kylon's assignment context and user request from an incoming ACP prompt.
  * Falls back gracefully to plain-text prompts (for direct ACP test clients).
@@ -74,30 +126,58 @@ export function parseInboundAttachments(rawPrompt) {
 export function parseIncomingPrompt(rawPrompt) {
   const fullText = String(rawPrompt || '').trim();
 
-  const ctxIdx = fullText.lastIndexOf('[Current Assignment Context]');
-  const reqIdx = fullText.lastIndexOf('[User Request]');
+  const reqIdx = findCurrentUserRequestIndex(fullText);
+  const ctxSearchScope = reqIdx !== -1 ? fullText.slice(0, reqIdx) : fullText;
+  const ctxIdx = findLastStandaloneHeader(ctxSearchScope, '[Current Assignment Context]');
   const isKylonEnvelope = Boolean(ctxIdx !== -1 && reqIdx !== -1 && reqIdx > ctxIdx);
 
-  // Scope ID extraction strictly to [Current Assignment Context] so earlier sections like
-  // "## Room Snapshot\n- Room: coding-room" never shadow the real room ID.
+  // Scope ID extraction strictly to [Current Assignment Context] + [Workspace Command Scope]
+  // so earlier sections like "## Room Snapshot\n- Room: coding-room" and later untrusted
+  // history blocks ([Thread Root], [Quoted Message], [Recent Room Messages]) never shadow real IDs.
   const ctxSection = ctxIdx !== -1
     ? fullText.slice(ctxIdx, reqIdx > ctxIdx ? reqIdx : undefined)
     : fullText;
 
+  const ctxSections = isKylonEnvelope
+    ? [...ctxSection.matchAll(/^\[([A-Z][^\]\r\n]{1,60})\][ \t]*$/gm)].map((m) => m[1].trim())
+    : [];
+
+  const assignmentBlock = isKylonEnvelope
+    ? extractBracketedSection(ctxSection, 'Current Assignment Context') || ctxSection
+    : ctxSection;
+  const scopeBlock = isKylonEnvelope
+    ? extractBracketedSection(ctxSection, 'Workspace Command Scope') || ''
+    : '';
+  const attachmentsBlock = isKylonEnvelope
+    ? extractBracketedSection(ctxSection, 'Current Message Attachments') || ''
+    : '';
+  const trustedMetaBlock = scopeBlock ? `${assignmentBlock}\n${scopeBlock}` : assignmentBlock;
+
   const workspaceMatch =
-    ctxSection.match(/^-\s*Workspace:\s*([A-Za-z0-9_-]+)/m) ||
-    ctxSection.match(/--scope-workspace\s+([A-Za-z0-9_-]+)/);
+    trustedMetaBlock.match(/^-\s*Workspace:\s*([A-Za-z0-9_-]+)/m) ||
+    trustedMetaBlock.match(/--scope-workspace\s+([A-Za-z0-9_-]+)/);
   const roomMatch =
-    ctxSection.match(/^-\s*Room:\s*([A-Za-z0-9_-]+)/m) ||
-    ctxSection.match(/--scope-room\s+([A-Za-z0-9_-]+)/);
+    trustedMetaBlock.match(/^-\s*Room:\s*([A-Za-z0-9_-]+)/m) ||
+    trustedMetaBlock.match(/--scope-room\s+([A-Za-z0-9_-]+)/);
   const threadMatch =
-    ctxSection.match(/^-\s*(?:Thread(?:\s+root)?|Root\s+message):\s*([A-Za-z0-9_-]+)/mi) ||
-    ctxSection.match(/--root\s+([A-Za-z0-9_-]+)/);
+    trustedMetaBlock.match(/^-\s*(?:Thread(?:\s+root)?|Root\s+message):\s*([A-Za-z0-9_-]+)/mi) ||
+    trustedMetaBlock.match(/--root\s+([A-Za-z0-9_-]+)/);
   const triggerMatch =
-    ctxSection.match(/^-\s*Trigger\s+message:\s*([A-Za-z0-9_-]+)/mi) ||
-    ctxSection.match(/^-\s*Message(?:\s+id)?:\s*([A-Za-z0-9_-]+)/mi);
-  const ctxKeys = [...ctxSection.matchAll(/^-\s*([^:\r\n]+):/gm)].map((m) => m[1].trim());
+    trustedMetaBlock.match(/^-\s*Trigger\s+message:\s*([A-Za-z0-9_-]+)/mi) ||
+    attachmentsBlock.match(/^-\s*Trigger\s+message:\s*([A-Za-z0-9_-]+)/mi) ||
+    trustedMetaBlock.match(/^-\s*Message(?:\s+id)?:\s*([A-Za-z0-9_-]+)/mi);
+  const ctxKeys = [...assignmentBlock.matchAll(/^-\s*([^:\r\n]+):/gm)].map((m) => m[1].trim());
   const attachments = isKylonEnvelope ? parseInboundAttachments(ctxSection) : [];
+  const quotedMessage = isKylonEnvelope ? extractBracketedSection(ctxSection, 'Quoted Message') : null;
+  const promptAnnotations = isKylonEnvelope
+    ? extractBracketedSection(ctxSection, [
+        'Current Message Annotations',
+        'Message Annotations',
+        'Annotations',
+        'Artifact Comments',
+        'Inline Annotations',
+      ])
+    : null;
 
   const snapshotIdx = fullText.lastIndexOf('## Room Snapshot');
   const roomNameMatch = snapshotIdx !== -1
@@ -151,11 +231,14 @@ export function parseIncomingPrompt(rawPrompt) {
     threadRootId: threadMatch ? threadMatch[1] : null,
     triggerMessageId: triggerMatch ? triggerMatch[1] : null,
     ctxKeys,
+    ctxSections,
     authorName,
     authorType,
     authorId,
     userText,
     attachments,
+    quotedMessage,
+    promptAnnotations,
   };
 }
 
