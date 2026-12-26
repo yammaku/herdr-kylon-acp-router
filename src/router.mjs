@@ -3905,12 +3905,32 @@ async function executeSingleTurn({
     })
     .catch(() => {});
 
-  await feedback?.markDone(workingCtx);
+  const isErrorTurn = outcome.statusState === 'error' || finalInfo?.status?.state === 'error';
+  if (isErrorTurn) {
+    await feedback?.clearWorking(workingCtx);
+  } else {
+    await feedback?.markDone(workingCtx);
+  }
   const extraCards = await buildTurnMountCards();
+
+  let outText =
+    reply ||
+    (isErrorTurn
+      ? `\`${route.target}\` 本轮执行报错（${finalInfo?.status?.msg || 'error'}），可发 \`!screen\` 查看完整终端输出。`
+      : `\`${route.target}\` 已完成处理（turn ${outcome.latestInfo?.turn ?? '?'}），可发 \`!screen\` 查看完整终端输出。`);
+  if (
+    isErrorTurn &&
+    !nativeRes.reply &&
+    /INVALID_ARGUMENT\s*\(code 400\)|file or media data is empty, corrupted, or malformed/i.test(
+      `${outText}\n${finalInfo?.status?.msg || ''}`
+    )
+  ) {
+    outText += '\n\n（会话上下文可能混入了损坏或异常的媒体文件，可回滚清理该轮次或发 `!switch` 切新会话恢复。）';
+  }
 
   return {
     cancelled: false,
-    text: reply || `\`${route.target}\` 已完成处理（turn ${outcome.latestInfo?.turn ?? '?'}），可发 \`!screen\` 查看完整终端输出。`,
+    text: outText,
     ...(extraCards.length > 0 ? { extraCards } : {}),
   };
 }

@@ -130,7 +130,8 @@ function stripLeadingEchoedPrompt(lines, sentText) {
       : Math.min(firstLineCompact.length, sentCompact.length);
     out.shift();
 
-    let guard = Math.max(String(sentText || '').split('\n').length * 6 + 20, 40);
+    const sentLines = String(sentText || '').split('\n').length;
+    let guard = Math.max(sentLines * 6 + 20, Math.ceil(sentCompact.length / 8) + 30, 80);
     while (out.length > 0 && cursor < sentCompact.length && guard > 0) {
       const cur = out[0].trim();
       if (isChromeLine(cur)) {

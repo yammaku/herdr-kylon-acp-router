@@ -14,6 +14,7 @@ import {
 } from '../src/message-context.mjs';
 import { createAcpServer } from '../src/acp-server.mjs';
 import { extractNewReply } from '../src/reply-extractor.mjs';
+import { forwardToChief } from '../src/router.mjs';
 
 function createRpcClient(serverOpts) {
   const input = new PassThrough();
@@ -471,6 +472,130 @@ test('ACP server forwards Kylon native annotation-only and text+annotation messa
     assert.equal(reply3, '收到空消息，未转发给本机 Chief。');
 
     input.end();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractNewReply strips long single-paragraph CJK prompt wrapped to 50+ lines in a narrow 38-col pane', () => {
+  const longPrompt =
+    'OK，那个 trash 的那个我同意，可以去派活儿。然后那个 library 那个我很难 visualize 它到底长什么样子，' +
+    '就是你要明白我们本身这里面是有一个 UX 交互的，用户新建一个 board 自动的就会弹出来这个 template，' +
+    '会让他去选择一个 template。我不知道你按照你那个 option A 会不会依然是这个样子的？我现在很难 visualize。' +
+    '然后第三点就是说，其实我觉得还应该做一个比较深入的一个 audit，去看看哪里还是不够原生，你知道吗？' +
+    '因为我以前我们抓过这个事儿，但是不知道为什么还是总会漏。这个我觉得你可以去起一个 advisor，就是 Opus 5.6 Max，' +
+    '你给他几个方向对吧？去看一看有哪些地方还不够 native。当然了，我们要去做 native 的时候，实际上只是就相当于做个壳嘛，' +
+    '对吧？在这个 iPhone 上做个壳，而不是说去增加复杂度，去改变我们这个产品啊画布里面的很多东西。' +
+    '它只是就相当于是在 iPhone 上是一个它自己的一个壳，一个 adapter 一样，这是我的理解，对吧？' +
+    '未来应该是好 scale、好 maintain 的这一个东西，而不是说改了一个别的地方它就坏掉了。' +
+    '因为我的理解是，就是我们在 iOS 上越能够使用它原生的组件的话，这个软件应该是性能越好、越简单、越流畅的，而且越好 maintain 的。这是我的一个理解啊。';
+
+  // Wrap into 12-char chunks (~50+ lines, simulating a narrow 38-col terminal)
+  const wrapped = [];
+  for (let i = 0; i < longPrompt.length; i += 12) {
+    wrapped.push((i === 0 ? '> ' : '  ') + longPrompt.slice(i, i + 12));
+  }
+  assert.ok(wrapped.length > 45);
+
+  const beforeText = '旧消息\n────────────────────\n>\n────────────────────';
+  const afterText = [
+    '旧消息',
+    ...wrapped,
+    '',
+    '⚠ INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.',
+    '────────────────────',
+    '>',
+    '────────────────────',
+  ].join('\n');
+
+  const extracted = extractNewReply({ beforeText, afterText, sentText: longPrompt });
+  assert.doesNotMatch(extracted, /这是我的一个理解啊/);
+  assert.doesNotMatch(extracted, /性能越好/);
+  assert.match(extracted, /INVALID_ARGUMENT \(code 400\)/);
+});
+
+test('forwardToChief clears working reaction without marking done when session finishes in error state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-err-turn-'));
+  const events = [];
+  const feedback = {
+    async markWorking(ctx) {
+      events.push('working');
+      return ctx;
+    },
+    async clearWorking() {
+      events.push('clearWorking');
+    },
+    async markDone() {
+      events.push('done');
+    },
+    startActiveQueueWatcher() {
+      return { stop() {} };
+    },
+    async checkNewerHumanMessages() {
+      return [];
+    },
+  };
+
+  const errMsg = 'INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.';
+  let state = 'idle';
+  let screen = '旧消息\n────────────────────\n>\n────────────────────';
+  const fakeHc = {
+    async get(target) {
+      return {
+        name: target,
+        state: 'live',
+        status: { state, msg: state === 'error' ? errMsg : '', turn: 171, status_ms: Date.now() },
+      };
+    },
+    async read() {
+      return { text: screen };
+    },
+    async send(_target, text) {
+      state = 'error';
+      screen = [
+        '旧消息',
+        `> ${text}`,
+        '',
+        `⚠ ${errMsg}`,
+        '────────────────────',
+        '>',
+        '────────────────────',
+      ].join('\n');
+      return { state: 'error', turn: 171 };
+    },
+    async wait() {
+      return { state: 'error', turn: 171 };
+    },
+  };
+
+  try {
+    const res = await forwardToChief({
+      userText: '帮我看下这两个界面',
+      parsed: { workspaceId: 'ws1', roomId: 'r1', threadRootId: 't1', triggerMessageId: 'm_err_1' },
+      route: { id: 'r_err', target: 'ux-chief-err-test', mode: 'reply' },
+      config: { waitChunkSeconds: 5, maxWaitRounds: 1, readHistoryLines: 80, tagReplies: true },
+      hc: fakeHc,
+      feedback,
+      stateStore: {
+        async read() { return { inFlight: null, queue: [] }; },
+        async write() {},
+        async clear() {},
+      },
+      watchStore: {
+        async write() {},
+        async clear() {},
+      },
+      watermarkStore: {
+        async read() { return null; },
+        async markLiveTurnStart() {},
+        async clearLiveLease() {},
+        async markDelivered() {},
+      },
+    });
+
+    assert.deepEqual(events, ['working', 'clearWorking']);
+    assert.match(res.text, /INVALID_ARGUMENT \(code 400\)/);
+    assert.match(res.text, /损坏或异常的媒体文件/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
