@@ -1088,12 +1088,21 @@ test('Verified Mac-initiated [bind:<target>:<nonce>] registers new Thread and re
 
   const validNonce = 'a1b2c3d4e5f60718293a4b5c';
   const labels = { chief4: { kylon_bind: validNonce } };
+  const sentPrompts = [];
   const mockHc = {
     async get(target) {
       if (target === 'chief4') {
-        return { state: 'live', labels: { ...labels.chief4 }, status: { state: 'idle' } };
+        return { state: 'live', turn: sentPrompts.length + 1, labels: { ...labels.chief4 }, status: { state: 'idle' } };
       }
       throw new Error('not found');
+    },
+    async read() {
+      if (sentPrompts.length === 0) return { text: '' };
+      return { text: `> ${sentPrompts[sentPrompts.length - 1]}\n  chief4 已收到并汇报进度。` };
+    },
+    async send(_target, text) {
+      sentPrompts.push(text);
+      return { turn: sentPrompts.length + 1, wait: { state: 'idle' } };
     },
     async setLabels(target, kv) {
       labels[target] = { ...(labels[target] || {}), ...kv };
@@ -1131,6 +1140,11 @@ test('Verified Mac-initiated [bind:<target>:<nonce>] registers new Thread and re
     configPath: cfgPath,
     hcClientFactory: () => mockHc,
     threadsClientFactory: () => mockThreads,
+    feedbackFactory: () => ({
+      async markWorking() {},
+      async markDone() {},
+      startActiveQueueWatcher() { return { stop() {} }; },
+    }),
   });
   const rl = server.start();
 
@@ -1193,6 +1207,23 @@ test('Verified Mac-initiated [bind:<target>:<nonce>] registers new Thread and re
       resolveRoute(cfgAfter, { roomId: 'room_project', threadRootId: 'thr_chief3' }).handedOverTo.threadRootId,
       'thr_chief4_auto'
     );
+
+    // Follow-up human reply inside the bound thread must NOT be swallowed when Kylon quotes
+    // the already-consumed [bind:...] root message inside [Thread Root].
+    const followup = await sendReq({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'session/prompt',
+      params: {
+        sessionId: sid,
+        prompt: [{
+          type: 'text',
+          text: `[Current Assignment Context]\n- Workspace: ws1\n- Room: room_project\n- Thread root: thr_chief4_auto\n- Trigger message: m_followup_1\n\n[Thread Root]\n新会话上线\n[title:chief4 — 接棒 chief3]\n[bind:chief4:${validNonce}:from=chief3]\n\n[User Request]\nAuthor: Owner (human, \`user_owner\`)\n汇报一下进度`,
+        }],
+      },
+    });
+    assert.deepEqual(sentPrompts, ['汇报一下进度']);
+    assert.match(followup.notifications[0].params.update.content.text, /chief4 已收到并汇报进度/);
   } finally {
     rl.close();
     input.end();

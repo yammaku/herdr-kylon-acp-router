@@ -32,7 +32,11 @@ export async function tryHandleVerifiedSessionBind({
   threadsClient,
   logger = () => {},
 }) {
-  const directive = parseSessionBindDirective(rawPromptText);
+  // Only inspect the current [User Request] body when parsing a Kylon envelope so
+  // quoted [Thread Root] / [Recent Room Messages] carrying an already-consumed
+  // [bind:<target>:<nonce>] never swallow follow-up human replies in the thread.
+  const bindSourceText = parsed?.isKylonEnvelope ? parsed.userText || '' : rawPromptText;
+  const directive = parseSessionBindDirective(bindSourceText);
   if (!directive) return null;
 
   const threadRootId = parsed.threadRootId || parsed.triggerMessageId;

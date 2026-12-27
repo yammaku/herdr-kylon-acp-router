@@ -274,7 +274,8 @@ export async function tryHandleVerifiedAsyncDelivery({
   publishRichUiFn = publishRichUi,
   logger = () => {},
 } = {}) {
-  const trigger = extractAsyncDeliveryTrigger(rawPromptText);
+  const triggerSourceText = parsed?.isKylonEnvelope ? parsed.userText || '' : rawPromptText;
+  const trigger = extractAsyncDeliveryTrigger(triggerSourceText);
   if (!trigger) {
     return { handled: false };
   }
