@@ -3261,6 +3261,37 @@ export async function forwardToChief({
   const isNowCommand = /^!now\s+/i.test(rawTrimmed);
   const cleanPrompt = rawTrimmed.replace(/^!now\s+/i, '').trim();
 
+  const applyAdoptedTarget = async (newTarget, adoptedInfo) => {
+    if (!newTarget || newTarget === route.target) return;
+    const oldTarget = route.target;
+    route = { ...route, target: newTarget };
+    if (config?.configPath && route?.match?.roomId) {
+      await upsertRoute(config.configPath, {
+        roomId: route.match.roomId,
+        roomName: route.match.roomName || parsed?.roomName,
+        threadRootId: route.match.threadRootId,
+        target: newTarget,
+        title: route.title,
+        description: `Session thread for ${newTarget}`,
+      }).catch(() => {});
+    }
+    if (watermarkStore) {
+      const oldWm = await watermarkStore.read(oldTarget).catch(() => null);
+      const existingNewWm = await watermarkStore.read(newTarget).catch(() => null);
+      if (oldWm && !existingNewWm) {
+        await watermarkStore
+          .write(newTarget, {
+            ...(oldWm.resumeMeta ? { resumeMeta: oldWm.resumeMeta } : {}),
+            ...(oldWm.transcriptPath ? { transcriptPath: oldWm.transcriptPath } : {}),
+            ...(typeof adoptedInfo?.created_ms === 'number'
+              ? { transcriptCreatedMs: adoptedInfo.created_ms }
+              : {}),
+          })
+          .catch(() => {});
+      }
+    }
+  };
+
   let info;
   try {
     info = await hc.get(route.target);
@@ -3277,10 +3308,36 @@ export async function forwardToChief({
         stopReason: 'end_turn',
       };
     }
-    return {
-      text: `本机 herdr-core 中未找到目标会话 \`${route.target}\`（${err.message}）。请确认该 Chief 已启动，或发 \`!status\` 检查。`,
-      stopReason: 'end_turn',
-    };
+    const recoveryProject = resolveProject(config, parsed);
+    const missingRecovery = await attemptRestartRecovery({
+      target: route.target,
+      info: null,
+      missingSlot: true,
+      route,
+      project: recoveryProject,
+      config,
+      hc,
+      watermarkStore,
+    }).catch(() => ({ recovered: false }));
+    if (missingRecovery?.recovered && missingRecovery.info) {
+      if (missingRecovery.adoptedTarget) {
+        await applyAdoptedTarget(missingRecovery.adoptedTarget, missingRecovery.info);
+      }
+      info = missingRecovery.info;
+    } else if (
+      missingRecovery?.reason === 'launch_failed' ||
+      missingRecovery?.reason === 'boot_timeout'
+    ) {
+      return {
+        text: missingRecovery.message,
+        stopReason: 'end_turn',
+      };
+    } else {
+      return {
+        text: `本机 herdr-core 中未找到目标会话 \`${route.target}\`（${err.message}）。请确认该 Chief 已启动，或发 \`!status\` 检查。`,
+        stopReason: 'end_turn',
+      };
+    }
   }
 
   if (info.state !== 'live' && route.handedOverTo?.threadRootId) {
@@ -3316,6 +3373,9 @@ export async function forwardToChief({
           `目标会话 \`${route.target}\` 当前不可用（state=${info.state}），未送达消息。`,
         stopReason: 'end_turn',
       };
+    }
+    if (recovery.adoptedTarget) {
+      await applyAdoptedTarget(recovery.adoptedTarget, recovery.info);
     }
     info = recovery.info;
   }

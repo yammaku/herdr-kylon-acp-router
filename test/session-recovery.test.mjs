@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   isBareShellSession,
   isRestartStoppedSession,
   needsRestartRecovery,
+  isHcIdShapedName,
+  isValidHcName,
+  deriveValidHcName,
   extractSessionIdFromTranscriptPath,
   captureResumeMeta,
   buildResumeArgv,
@@ -272,6 +275,213 @@ test('session-recovery: forwardToChief auto-recovers bare-shell keep:true slot i
     });
     assert.equal(orphanSends.length, 0);
     assert.match(orphanRes.text, /已拦截本次投递/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('session-recovery: derives valid hc --name for ID-shaped targets and adopts already-resumed live sessions on stopped/missing slots', async () => {
+  assert.equal(isHcIdShapedName('t7'), true);
+  assert.equal(isHcIdShapedName('t1rw'), true);
+  assert.equal(isHcIdShapedName('macbook/t4n'), true);
+  assert.equal(isHcIdShapedName('creative-chief-2'), false);
+  assert.equal(isValidHcName('t1rw'), false);
+  assert.equal(isValidHcName('creative-chief-2'), true);
+  assert.equal(
+    deriveValidHcName({ target: 't1rw', route: { title: 'creative-chief-2 — loaf-coding' } }),
+    'creative-chief-2'
+  );
+  assert.equal(deriveValidHcName({ target: 't1rw', route: { title: '中文标题' } }), 'session-t1rw');
+
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-recovery-idname-'));
+  try {
+    const wmStore = createWatermarkStore(join(dir, 'watermarks'));
+    const configPath = join(dir, 'routes.json');
+    const uuid = '758f813e-4da0-467c-83dd-7ccfb7b4f84d';
+
+    const seedRoutes = async (target = 't1rw') => {
+      await writeFile(
+        configPath,
+        JSON.stringify(
+          {
+            projects: [{ roomId: 'room_loaf', roomName: 'loaf-coding', repoPath: '/Volumes/Dev/code/Eva', herdrSpaceId: 'space_1' }],
+            routes: [
+              {
+                id: 'loaf-coding-t1rw-7f78e0',
+                match: { roomId: 'room_loaf', roomName: 'loaf-coding', threadRootId: 'thr_c2' },
+                target,
+                title: 'creative-chief-2 — loaf-coding',
+                mode: 'reply',
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+    };
+
+    await wmStore.markDelivered('t1rw', {
+      turn: 191,
+      statusMs: 1000,
+      deliveredReply: 'previous',
+      transcriptPath: `/Users/demo/.gemini/antigravity-cli/brain/${uuid}/.system_generated/logs/transcript_full.jsonl`,
+      resumeMeta: {
+        provider: 'agy',
+        sessionId: uuid,
+        cwd: '/Volumes/Dev/wt/rv-one-rule',
+        model: 'gemini-4-neon-xhigh',
+        permission: 'bypass',
+        keep: true,
+      },
+    });
+
+    const config = {
+      configPath,
+      readHistoryLines: 100,
+      waitChunkSeconds: 5,
+      maxWaitRounds: 1,
+      earlyReplyCheckSeconds: 0,
+      spawnPresets: {
+        agy: { cmd: ['/usr/local/bin/agy', '--dangerously-skip-permissions'] },
+      },
+      projects: [{ roomId: 'room_loaf', roomName: 'loaf-coding', repoPath: '/Volumes/Dev/code/Eva', herdrSpaceId: 'space_1' }],
+    };
+
+    // Case 1: ID-shaped `t1rw` is stopped_by_restart and NO live terminal resumed it ->
+    // respawns under valid name `creative-chief-2`, removes old `t1rw` AFTER run, updates routes.json, delivers prompt!
+    await seedRoutes('t1rw');
+    const events = [];
+    let respawned = false;
+    const fakeHcRespawn = {
+      async list() {
+        return [];
+      },
+      async get(t) {
+        if (t === 't1rw' && !respawned) {
+          return {
+            address: 't1rw',
+            state: 'finished',
+            reason: 'stopped_by_restart',
+            cwd: '/Volumes/Dev/wt/rv-one-rule',
+          };
+        }
+        if (t === 'creative-chief-2' && respawned) {
+          return {
+            address: 't2aa',
+            name: 'creative-chief-2',
+            state: 'live',
+            cwd: '/Volumes/Dev/wt/rv-one-rule',
+            status: { app: 'antigravity', state: 'done' },
+            turn: 1,
+          };
+        }
+        throw new Error(`no terminal "${t}"`);
+      },
+      async run(opts) {
+        events.push(['run', opts.name]);
+        assert.equal(isValidHcName(opts.name), true);
+        assert.equal(opts.name, 'creative-chief-2');
+        respawned = true;
+      },
+      async rm(t) {
+        events.push(['rm', t]);
+      },
+      async read() {
+        return { text: '> are you working?\nYes, resumed cleanly!' };
+      },
+      async send(t, text) {
+        events.push(['send', t, text]);
+        return { wait: { ended: true, reason: 'done' } };
+      },
+    };
+
+    const res1 = await forwardToChief({
+      userText: 'are you working?',
+      parsed: { workspaceId: 'ws_1', roomId: 'room_loaf', roomName: 'loaf-coding', threadRootId: 'thr_c2' },
+      route: {
+        target: 't1rw',
+        title: 'creative-chief-2 — loaf-coding',
+        mode: 'reply',
+        match: { roomId: 'room_loaf', roomName: 'loaf-coding', threadRootId: 'thr_c2' },
+      },
+      config,
+      hc: fakeHcRespawn,
+      feedback: null,
+      watermarkStore: wmStore,
+    });
+    assert.deepEqual(events.slice(0, 2), [
+      ['run', 'creative-chief-2'],
+      ['rm', 't1rw'],
+    ]);
+    assert.deepEqual(events[2], ['send', 'creative-chief-2', 'are you working?']);
+    assert.match(res1.text, /Yes, resumed cleanly!/);
+    const saved1 = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(saved1.routes[0].target, 'creative-chief-2');
+
+    // Case 2: Old slot `t1rw` already gone (`no terminal "t1rw"`), while live terminal `t1tq` (`creative-chief-2`)
+    // already resumed the exact same UUID -> adopts `creative-chief-2` WITHOUT calling hc.run!
+    await seedRoutes('t1rw');
+    let runCalled = false;
+    const adoptedSends = [];
+    const labeled = [];
+    const fakeHcAdopt = {
+      async list() {
+        return [
+          { address: 't1tq', name: 'creative-chief-2', agent: 'antigravity', state: 'live', status: 'done', cwd: '/Volumes/Dev/wt/rv-one-rule' },
+        ];
+      },
+      async get(t) {
+        if (t === 't1tq' || t === 'creative-chief-2') {
+          return {
+            address: 't1tq',
+            name: 'creative-chief-2',
+            state: 'live',
+            cwd: '/Volumes/Dev/wt/rv-one-rule',
+            argv: ['agy', '--dangerously-skip-permissions', '--resume', uuid],
+            status: { app: 'antigravity', state: 'done' },
+            turn: 16,
+          };
+        }
+        throw new Error(`no terminal "${t}"`);
+      },
+      async setLabels(t, labels) {
+        labeled.push([t, labels]);
+      },
+      async run() {
+        runCalled = true;
+      },
+      async read() {
+        return { text: '> are you working?\nAlready working on train 9!' };
+      },
+      async send(t, text) {
+        adoptedSends.push([t, text]);
+        return { wait: { ended: true, reason: 'done' } };
+      },
+    };
+
+    const res2 = await forwardToChief({
+      userText: 'are you working?',
+      parsed: { workspaceId: 'ws_1', roomId: 'room_loaf', roomName: 'loaf-coding', threadRootId: 'thr_c2' },
+      route: {
+        target: 't1rw',
+        title: 'creative-chief-2 — loaf-coding',
+        mode: 'reply',
+        match: { roomId: 'room_loaf', roomName: 'loaf-coding', threadRootId: 'thr_c2' },
+      },
+      config,
+      hc: fakeHcAdopt,
+      feedback: null,
+      watermarkStore: wmStore,
+    });
+    assert.equal(runCalled, false);
+    assert.deepEqual(adoptedSends, [['creative-chief-2', 'are you working?']]);
+    assert.equal(labeled.length, 1);
+    assert.equal(labeled[0][0], 'creative-chief-2');
+    assert.match(res2.text, /Already working on train 9!/);
+    const saved2 = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(saved2.routes[0].target, 'creative-chief-2');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

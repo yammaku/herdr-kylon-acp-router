@@ -12,6 +12,109 @@ import {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHELL_NAMES = new Set(['zsh', 'bash', 'sh', 'fish', 'dash', 'tcsh', 'csh', 'ksh', 'nu']);
+const HC_VALID_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const HC_ID_SHAPED_RE = /^(?:[^/]+\/)?t[0-9a-z]+$/i;
+
+export function isHcIdShapedName(name) {
+  return HC_ID_SHAPED_RE.test(String(name || '').trim());
+}
+
+export function isValidHcName(name) {
+  const s = String(name || '').trim();
+  return Boolean(s) && HC_VALID_NAME_RE.test(s) && !isHcIdShapedName(s);
+}
+
+function sanitizeHcNameCandidate(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/[-_.]+$/, '')
+    .slice(0, 32);
+  return isValidHcName(cleaned) ? cleaned : '';
+}
+
+/**
+ * Derive a valid `hc run --name` value for respawning a terminal.
+ * `herdr-core` rejects names shaped like terminal IDs (e.g. `t7`, `t1rw`), so when a route
+ * was bound by address rather than a durable name, derive a clean name from `info.name`,
+ * `route.title` (e.g. `"creative-chief-2 — loaf-coding"` -> `"creative-chief-2"`), or
+ * a safe `session-<id>` fallback.
+ */
+export function deriveValidHcName({ target = '', route = null, info = null } = {}) {
+  if (isValidHcName(target)) return String(target).trim();
+  if (isValidHcName(info?.name)) return String(info.name).trim();
+
+  const titlePrefix = String(route?.title || '')
+    .split(/\s+[—–-]\s+|\s*\/\s*/)
+    .map((s) => s.trim())
+    .find(Boolean);
+  const fromTitle = sanitizeHcNameCandidate(titlePrefix);
+  if (fromTitle) return fromTitle;
+
+  const fromTarget = sanitizeHcNameCandidate(`session-${String(target || '').replace(/[^a-z0-9._-]+/gi, '-')}`);
+  return fromTarget || 'chief-session';
+}
+
+function extractAnyResumeSessionId(info) {
+  return extractAgySessionId(info) || extractClaudeSessionId(info) || extractCodexResumeIdFromArgv(info) || null;
+}
+
+function normalizeCwd(p) {
+  return String(p || '').trim().replace(/\/+$/, '');
+}
+
+async function findExistingLiveResumedSession({ hc, sessionId = null, cwd = '', preferredNames = [] } = {}) {
+  if (typeof hc?.list !== 'function' || typeof hc?.get !== 'function') return null;
+  let terminals;
+  try {
+    terminals = await hc.list();
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(terminals) || terminals.length === 0) return null;
+
+  const targetCwd = normalizeCwd(cwd);
+  const preferredLower = new Set(preferredNames.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+  const liveCandidates = terminals.filter((t) => t?.state === 'live' && t?.address);
+  let nameMatchFallback = null;
+
+  for (const term of liveCandidates) {
+    // Fast skip obvious bare shells unless their name explicitly matches a preferred target
+    const isLikelyBareShell = SHELL_NAMES.has(String(term.agent || '').toLowerCase()) && !term.status;
+    if (isLikelyBareShell && !preferredLower.has(String(term.name || '').toLowerCase())) {
+      continue;
+    }
+
+    let candInfo;
+    try {
+      candInfo = await hc.get(term.address);
+    } catch {
+      continue;
+    }
+    if (!candInfo || candInfo.state !== 'live' || isBareShellSession(candInfo)) continue;
+
+    const adoptedTarget = isValidHcName(candInfo.name) ? candInfo.name.trim() : candInfo.address || term.address;
+    if (sessionId && extractAnyResumeSessionId(candInfo) === sessionId) {
+      return { adoptedTarget, info: candInfo, matchReason: 'session_id' };
+    }
+
+    if (
+      !nameMatchFallback &&
+      preferredLower.size > 0 &&
+      candInfo.name &&
+      preferredLower.has(String(candInfo.name).trim().toLowerCase())
+    ) {
+      const candCwd = normalizeCwd(candInfo.foreground?.cwd || candInfo.cwd);
+      if (!targetCwd || !candCwd || candCwd === targetCwd) {
+        nameMatchFallback = { adoptedTarget, info: candInfo, matchReason: 'name_and_cwd' };
+      }
+    }
+  }
+
+  return nameMatchFallback;
+}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -356,6 +459,7 @@ async function waitForRecoveredAgentBoot(hc, target, { timeoutMs = 12000, pollMs
 export async function attemptRestartRecovery({
   target,
   info,
+  missingSlot = false,
   route = null,
   project = null,
   config = {},
@@ -367,7 +471,7 @@ export async function attemptRestartRecovery({
   agyBrainRoot,
   codexSessionsRoot,
 } = {}) {
-  if (!needsRestartRecovery(info)) {
+  if (!missingSlot && !needsRestartRecovery(info)) {
     return { recovered: false, notNeeded: true, info };
   }
   if (route?.handedOverTo?.threadRootId) {
@@ -383,6 +487,45 @@ export async function attemptRestartRecovery({
     codexSessionsRoot,
   });
 
+  const spawnName = deriveValidHcName({ target, route, info });
+  const preferredNames = [...new Set([info?.name, spawnName, target].filter(isValidHcName))];
+
+  // Before respawning a stopped or missing slot, adopt an already-running live session that
+  // resumed the exact same session UUID (or durable Chief name in the same cwd) so we never
+  // spawn a duplicate instance or fail on an ID-shaped historical target like `t1rw`.
+  if (missingSlot || isRestartStoppedSession(info)) {
+    const existing = await findExistingLiveResumedSession({
+      hc,
+      sessionId: spec.sessionId,
+      cwd: spec.cwd,
+      preferredNames,
+    });
+    if (existing?.info) {
+      const kylonRoom = spec.kylonRoom || route?.match?.roomId || '';
+      const kylonThread = spec.kylonThread || route?.match?.threadRootId || '';
+      if (typeof hc.setLabels === 'function' && (kylonRoom || kylonThread)) {
+        await hc
+          .setLabels(existing.adoptedTarget, {
+            ...(kylonRoom ? { kylon_room: kylonRoom } : {}),
+            ...(kylonThread ? { kylon_thread: kylonThread } : {}),
+          })
+          .catch(() => {});
+      }
+      logger(
+        `auto-recovery adopted live session target=${target} -> ${existing.adoptedTarget} match=${existing.matchReason} provider=${detectProviderFromInfo(existing.info)}`
+      );
+      return {
+        recovered: true,
+        mode: 'adopted_live',
+        adoptedTarget: existing.adoptedTarget,
+        provider: detectProviderFromInfo(existing.info) !== 'unknown' ? detectProviderFromInfo(existing.info) : spec.provider,
+        sessionId: spec.sessionId,
+        cwd: existing.info?.foreground?.cwd || existing.info?.cwd || spec.cwd,
+        info: existing.info,
+      };
+    }
+  }
+
   const resumeArgv = buildResumeArgv({
     provider: spec.provider,
     sessionId: spec.sessionId,
@@ -393,9 +536,11 @@ export async function attemptRestartRecovery({
   });
 
   if (!resumeArgv || !spec.sessionId) {
-    const stateDesc = isBareShellSession(info)
-      ? '在主机重启后退回为空壳终端（`zsh`）'
-      : '在主机重启后已停止（`stopped_by_restart`）';
+    const stateDesc = missingSlot
+      ? '已不在本机终端列表中'
+      : isBareShellSession(info)
+        ? '在主机重启后退回为空壳终端（`zsh`）'
+        : '在主机重启后已停止（`stopped_by_restart`）';
     return {
       recovered: false,
       reason: 'no_resume_metadata',
@@ -403,9 +548,14 @@ export async function attemptRestartRecovery({
     };
   }
 
-  const mode = isBareShellSession(info) ? 'in_place_shell' : 'respawn_stopped';
+  const mode = missingSlot
+    ? 'respawn_missing'
+    : isBareShellSession(info)
+      ? 'in_place_shell'
+      : 'respawn_stopped';
+  const liveTarget = mode === 'in_place_shell' ? target : spawnName;
   logger(
-    `auto-recovering target=${target} mode=${mode} provider=${spec.provider} sessionId=${spec.sessionId} cwd=${spec.cwd || '(default)'}`
+    `auto-recovering target=${target}${liveTarget !== target ? ` -> ${liveTarget}` : ''} mode=${mode} provider=${spec.provider} sessionId=${spec.sessionId} cwd=${spec.cwd || '(default)'}`
   );
 
   try {
@@ -416,7 +566,7 @@ export async function attemptRestartRecovery({
         : `exec ${execCmd}`;
       await hc.send(target, fullCmd);
     } else {
-      if (typeof hc.rm === 'function') {
+      if (!missingSlot && spawnName === target && typeof hc.rm === 'function') {
         await hc.rm(target).catch(() => {});
       }
       const labels = {
@@ -426,7 +576,7 @@ export async function attemptRestartRecovery({
         ...(spec.herdrTabId ? { 'herdr.tab': spec.herdrTabId } : {}),
       };
       await hc.run({
-        name: target,
+        name: spawnName,
         cwd: spec.cwd || undefined,
         argv: resumeArgv,
         labels,
@@ -434,6 +584,9 @@ export async function attemptRestartRecovery({
         bg: true,
         keep: spec.keep,
       });
+      if (!missingSlot && spawnName !== target && typeof hc.rm === 'function') {
+        await hc.rm(target).catch(() => {});
+      }
     }
   } catch (err) {
     logger(`auto-recovery launch failed target=${target}: ${err.message}`);
@@ -444,26 +597,26 @@ export async function attemptRestartRecovery({
     };
   }
 
-  const { booted, info: freshInfo } = await waitForRecoveredAgentBoot(hc, target, {
+  const { booted, info: freshInfo } = await waitForRecoveredAgentBoot(hc, liveTarget, {
     timeoutMs: bootTimeoutMs,
     pollMs: bootPollMs,
   });
 
   if (!booted || !freshInfo || isBareShellSession(freshInfo)) {
-    logger(`auto-recovery boot did not settle target=${target} state=${freshInfo?.state || 'unknown'} app=${freshInfo?.status?.app || 'none'}`);
+    logger(`auto-recovery boot did not settle target=${liveTarget} state=${freshInfo?.state || 'unknown'} app=${freshInfo?.status?.app || 'none'}`);
     return {
       recovered: false,
       reason: 'boot_timeout',
-      message: `已尝试自动恢复重启前的会话 \`${target}\`（\`${spec.provider}\` / \`${spec.sessionId.slice(0, 8)}\`），但等待超时仍未就绪，暂未投递你的消息。稍候几秒再发或发 \`!screen\` 检查终端状态。`,
+      message: `已尝试自动恢复重启前的会话 \`${liveTarget}\`（\`${spec.provider}\` / \`${spec.sessionId.slice(0, 8)}\`），但等待超时仍未就绪，暂未投递你的消息。稍候几秒再发或发 \`!screen\` 检查终端状态。`,
     };
   }
 
   // Dismiss optional post-update modal banner (e.g. Antigravity "esc to dismiss") if present
   if (typeof hc.read === 'function' && typeof hc.keys === 'function') {
     try {
-      const snap = await hc.read(target, 15);
+      const snap = await hc.read(liveTarget, 15);
       if (/esc to dismiss/i.test(snap?.text || '')) {
-        await hc.keys(target, ['esc']).catch(() => {});
+        await hc.keys(liveTarget, ['esc']).catch(() => {});
         await sleep(300);
       }
     } catch {
@@ -471,10 +624,11 @@ export async function attemptRestartRecovery({
     }
   }
 
-  logger(`auto-recovery succeeded target=${target} provider=${spec.provider} app=${freshInfo.status?.app}`);
+  logger(`auto-recovery succeeded target=${liveTarget} provider=${spec.provider} app=${freshInfo.status?.app}`);
   return {
     recovered: true,
     mode,
+    ...(liveTarget !== target ? { adoptedTarget: liveTarget } : {}),
     provider: spec.provider,
     sessionId: spec.sessionId,
     cwd: spec.cwd,
