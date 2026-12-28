@@ -3992,3 +3992,133 @@ test('scanBoundSessionsForAsyncWakeups catches new settled turns and KYLON_CARD 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('processWatchTicket delivers >512 KiB human reply first and then delivers back-to-back trailing peer turn on next tick', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watchd-trailing-'));
+  try {
+    const transcriptPath = join(dir, 'transcript_full.jsonl');
+
+    const sentPrompt = 'OK，我测试了一下 debug 版本，录了两段屏，整理一下问题和方案。';
+    const proposalReply = '两段录屏完整看完了。\n\n### 第一批与第二批方案\n' + '详细方案内容。'.repeat(550);
+    const peerPrompt = '<hc from="t15t backend-chief">同步防撞留账：确认不动区零重叠</hc>';
+    const peerReply = '已与 backend-chief 完成防撞核对：100% 零重叠，等你对上面两批方案拍板后再开工。';
+
+    const toolBlob = 'z'.repeat(65 * 1024);
+    const lines = [
+      JSON.stringify({
+        step_index: 9308,
+        type: 'USER_INPUT',
+        created_at: '2026-12-28T01:54:57Z',
+        content: `<USER_REQUEST>\n${sentPrompt}\n</USER_REQUEST>`,
+      }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          step_index: 9309 + idx,
+          type: 'GENERIC',
+          created_at: '2026-12-28T02:00:55Z',
+          content: `tool-${idx}\n${toolBlob}`,
+        })
+      ),
+      JSON.stringify({
+        step_index: 9366,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-28T02:02:12Z',
+        content: proposalReply,
+      }),
+      JSON.stringify({
+        step_index: 9367,
+        type: 'USER_INPUT',
+        created_at: '2026-12-28T02:03:25Z',
+        content: `<USER_REQUEST>\n${peerPrompt}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        step_index: 9370,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-28T02:03:43Z',
+        content: peerReply,
+      }),
+    ];
+    await writeFile(transcriptPath, lines.join('\n') + '\n', 'utf8');
+
+    const watchStore = createWatchStore(join(dir, 'watches'));
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    await watermarkStore.write('ux-chief', {
+      transcriptPath,
+      transcriptCreatedMs: 1797593015138,
+    });
+    await watchStore.write('ux-chief', {
+      hcBin: 'mock-hc',
+      target: 'ux-chief',
+      roomId: '4920637f1f90',
+      threadRootId: '93e03284520d',
+      beforeText: '',
+      sentText: sentPrompt,
+      sentAtMs: Date.parse('2026-12-28T01:54:57Z'),
+      lastDeliveredText: '',
+      expectedTurn: 295,
+      readHistoryLines: 200,
+      reason: 'timeout',
+      createdAt: new Date().toISOString(),
+    });
+
+    const deliveredOrder = [];
+    const mockHc = {
+      async get() {
+        return {
+          address: 't1ux',
+          name: 'ux-chief',
+          state: 'live',
+          turn: 296,
+          created_ms: 1797593015138,
+          argv: ['agy'],
+          status: { app: 'antigravity', state: 'done', msg: peerReply },
+          status_ms: Date.parse('2026-12-28T02:03:45Z'),
+          cwd: '/Volumes/Dev/code/Eva',
+        };
+      },
+      async read() {
+        return { text: `${peerReply}\n> \n? for shortcuts` };
+      },
+    };
+    const stabilityMap = new Map();
+    const runTick = async () => {
+      const fresh = await watchStore.read('ux-chief');
+      return processWatchTicket(fresh, {
+        watchStore,
+        watermarkStore,
+        stabilityMap,
+        hcClientFactory: () => mockHc,
+        notifyRunner: async (args) => {
+          deliveredOrder.push({ mode: 'plain', text: args[1] });
+          return { ok: true };
+        },
+        richDeliverer: async (opts) => {
+          deliveredOrder.push({ mode: 'rich', text: opts.text });
+          return { delivered: true, eventId: `ev_${deliveredOrder.length}` };
+        },
+        logger: () => {},
+      });
+    };
+
+    // Tick 1: delivers Ray's >512 KiB proposal reply via richDeliverer and retains ticket for the trailing peer turn
+    const r1 = await runTick();
+    assert.equal(r1.action, 'final_delivered_trailing_pending');
+    assert.equal(deliveredOrder.length, 1);
+    assert.equal(deliveredOrder[0].mode, 'rich');
+    assert.equal(deliveredOrder[0].text, proposalReply);
+    const retained = await watchStore.read('ux-chief');
+    assert.ok(retained);
+    assert.equal(retained.sentText, '');
+    assert.equal(retained.lastDeliveredText, proposalReply);
+
+    // Tick 2: delivers the trailing peer sync reply and clears the watch ticket
+    const r2 = await runTick();
+    assert.equal(r2.action, 'final_delivered');
+    assert.equal(deliveredOrder.length, 2);
+    assert.equal(deliveredOrder[1].mode, 'plain');
+    assert.equal(deliveredOrder[1].text, peerReply);
+    assert.equal(await watchStore.read('ux-chief'), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

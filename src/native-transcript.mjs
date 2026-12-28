@@ -21,6 +21,10 @@ function normalizeForMatch(text) {
     .toLowerCase();
 }
 
+function isPeerHcPrompt(text) {
+  return /^<hc\s+from=/i.test(String(text || '').trim());
+}
+
 export function cleanAgyUserContent(raw) {
   let s = String(raw || '').trim();
   const reqMatch = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
@@ -238,12 +242,28 @@ export function parseAgyTranscriptTail(
     }
 
     if (userIdx === -1 && allowTimestampFallback && minTimestampMs > 0) {
-      for (let i = records.length - 1; i >= 0; i--) {
-        if (records[i]?.type !== 'USER_INPUT') continue;
-        const ts = records[i]?.created_at ? Date.parse(records[i].created_at) : 0;
-        if (Number.isFinite(ts) && ts >= minTimestampMs) {
-          userIdx = i;
-          break;
+      // When the original prompt wasn't a peer `<hc from=...>` message, prefer the earliest
+      // non-peer USER_INPUT >= minTimestampMs so a later peer sync never hijacks the human turn.
+      if (!isPeerHcPrompt(sentText)) {
+        for (let i = 0; i < records.length; i++) {
+          if (records[i]?.type !== 'USER_INPUT') continue;
+          const ts = records[i]?.created_at ? Date.parse(records[i].created_at) : 0;
+          if (!Number.isFinite(ts) || ts < minTimestampMs) continue;
+          const uText = cleanAgyUserContent(records[i].content);
+          if (!isPeerHcPrompt(uText)) {
+            userIdx = i;
+            break;
+          }
+        }
+      }
+      if (userIdx === -1) {
+        for (let i = records.length - 1; i >= 0; i--) {
+          if (records[i]?.type !== 'USER_INPUT') continue;
+          const ts = records[i]?.created_at ? Date.parse(records[i].created_at) : 0;
+          if (Number.isFinite(ts) && ts >= minTimestampMs) {
+            userIdx = i;
+            break;
+          }
         }
       }
     }
@@ -350,12 +370,15 @@ export async function resolveAgyTranscriptPathForTurn(
     if (resolvedKnown) {
       if (!sentText) return resolvedKnown;
       try {
-        const { text } = await readTailBytes(resolvedKnown, 512 * 1024);
-        const parsed = parseAgyTranscriptTail(text, {
-          sentText,
-          allowTimestampFallback: false,
-        });
-        if (parsed.foundUserTurn) return resolvedKnown;
+        for (const verifyBytes of [512 * 1024, 2 * 1024 * 1024]) {
+          const { text, truncated } = await readTailBytes(resolvedKnown, verifyBytes);
+          const parsed = parseAgyTranscriptTail(text, {
+            sentText,
+            allowTimestampFallback: false,
+          });
+          if (parsed.foundUserTurn) return resolvedKnown;
+          if (!truncated) break;
+        }
       } catch {
         // Fall through to live scan
       }
@@ -507,13 +530,19 @@ export async function readAgyTurnReplyWithMeta(
     if (!transcriptPath) {
       return { provider: 'agy', reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
     }
+    let lastTailText = '';
     for (const windowBytes of TAIL_WINDOWS) {
       try {
         const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
+        lastTailText = text;
         const parsed = parseAgyTranscriptTail(text, {
           sentText,
           minTimestampMs,
           requireSettled,
+          // Never trigger timestamp fallback on a truncated tail window before expanding to larger windows:
+          // a tool-heavy turn (>512 KiB) followed by a peer `<hc from>` message would otherwise match the
+          // peer turn and abort expansion, skipping the real reply.
+          allowTimestampFallback: !sentText,
         });
         if (parsed.foundUserTurn) {
           return {
@@ -528,6 +557,24 @@ export async function readAgyTurnReplyWithMeta(
         if (!truncated) break;
       } catch {
         return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+      }
+    }
+    if (sentText && minTimestampMs > 0 && lastTailText) {
+      const fallback = parseAgyTranscriptTail(lastTailText, {
+        sentText,
+        minTimestampMs,
+        requireSettled,
+        allowTimestampFallback: true,
+      });
+      if (fallback.foundUserTurn) {
+        return {
+          provider: 'agy',
+          reply: fallback.reply,
+          transcriptPath,
+          settled: fallback.settled,
+          foundUserTurn: true,
+          latestTimestampMs: Number(fallback.latestTimestampMs) || 0,
+        };
       }
     }
     return { provider: 'agy', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
@@ -707,13 +754,26 @@ export function parseCodexTranscriptTail(
     }
 
     if (userIdx === -1 && allowTimestampFallback && minTimestampMs > 0) {
-      for (let i = records.length - 1; i >= 0; i--) {
-        const uText = getCodexUserText(records[i]);
-        if (!uText) continue;
-        const ts = records[i]?.timestamp ? Date.parse(records[i].timestamp) : 0;
-        if (Number.isFinite(ts) && ts >= minTimestampMs) {
-          userIdx = i;
-          break;
+      if (!isPeerHcPrompt(sentText)) {
+        for (let i = 0; i < records.length; i++) {
+          const uText = getCodexUserText(records[i]);
+          if (!uText || isPeerHcPrompt(uText)) continue;
+          const ts = records[i]?.timestamp ? Date.parse(records[i].timestamp) : 0;
+          if (Number.isFinite(ts) && ts >= minTimestampMs) {
+            userIdx = i;
+            break;
+          }
+        }
+      }
+      if (userIdx === -1) {
+        for (let i = records.length - 1; i >= 0; i--) {
+          const uText = getCodexUserText(records[i]);
+          if (!uText) continue;
+          const ts = records[i]?.timestamp ? Date.parse(records[i].timestamp) : 0;
+          if (Number.isFinite(ts) && ts >= minTimestampMs) {
+            userIdx = i;
+            break;
+          }
         }
       }
     }
@@ -733,7 +793,30 @@ export function parseCodexTranscriptTail(
       }
     }
 
-    const { reply, latestTimestampMs, settled } = collectCodexReplySlice(records, sliceStart, records.length, {
+    // Stop before a subsequent distinct user turn once assistant prose has been seen
+    // (prevents a later peer `<hc from="...">` turn from bleeding into the user's reply).
+    let endIdx = records.length;
+    let sawProse = false;
+    for (let i = sliceStart; i < records.length; i++) {
+      const rec = records[i];
+      if (
+        (rec?.type === 'event_msg' && (rec.payload?.type === 'task_complete' || rec.payload?.type === 'agent_message')) ||
+        (rec?.type === 'response_item' &&
+          rec.payload?.type === 'message' &&
+          rec.payload?.role === 'assistant' &&
+          Boolean(extractCodexContentText(rec.payload.content, new Set(['output_text', 'text']))))
+      ) {
+        sawProse = true;
+      } else if (sawProse) {
+        const nextU = getCodexUserText(rec);
+        if (nextU && !matchesSentText(nextU, sentCompact)) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+
+    const { reply, latestTimestampMs, settled } = collectCodexReplySlice(records, sliceStart, endIdx, {
       minTimestampMs,
       requireSettled,
     });
@@ -778,9 +861,12 @@ export async function resolveCodexTranscriptPathForTurn(
       const st = await stat(knownTranscriptPath);
       if (st.isFile()) {
         if (!sentText) return knownTranscriptPath;
-        const { text } = await readTailBytes(knownTranscriptPath, 512 * 1024);
-        const parsed = parseCodexTranscriptTail(text, { sentText, allowTimestampFallback: false });
-        if (parsed.foundUserTurn) return knownTranscriptPath;
+        for (const verifyBytes of [512 * 1024, 2 * 1024 * 1024]) {
+          const { text, truncated } = await readTailBytes(knownTranscriptPath, verifyBytes);
+          const parsed = parseCodexTranscriptTail(text, { sentText, allowTimestampFallback: false });
+          if (parsed.foundUserTurn) return knownTranscriptPath;
+          if (!truncated) break;
+        }
       }
     } catch {
       // Fall through to scan
@@ -887,13 +973,16 @@ export async function readCodexTurnReplyWithMeta(
     if (!transcriptPath) {
       return { provider: 'codex', reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
     }
+    let lastTailText = '';
     for (const windowBytes of TAIL_WINDOWS) {
       try {
         const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
+        lastTailText = text;
         const parsed = parseCodexTranscriptTail(text, {
           sentText,
           minTimestampMs,
           requireSettled,
+          allowTimestampFallback: !sentText,
         });
         if (parsed.foundUserTurn) {
           return {
@@ -908,6 +997,24 @@ export async function readCodexTurnReplyWithMeta(
         if (!truncated) break;
       } catch {
         return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+      }
+    }
+    if (sentText && minTimestampMs > 0 && lastTailText) {
+      const fallback = parseCodexTranscriptTail(lastTailText, {
+        sentText,
+        minTimestampMs,
+        requireSettled,
+        allowTimestampFallback: true,
+      });
+      if (fallback.foundUserTurn) {
+        return {
+          provider: 'codex',
+          reply: fallback.reply,
+          transcriptPath,
+          settled: fallback.settled,
+          foundUserTurn: true,
+          latestTimestampMs: Number(fallback.latestTimestampMs) || 0,
+        };
       }
     }
     return { provider: 'codex', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };

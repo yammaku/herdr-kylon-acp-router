@@ -121,13 +121,13 @@ function normalizeForMatch(text) {
 function collectClaudeAssistantReplies(
   records,
   startIdx,
-  { minTimestampMs = 0, requireSettled = false, latestOnly = false } = {}
+  { minTimestampMs = 0, requireSettled = false, latestOnly = false, endIdx = records.length } = {}
 ) {
   const order = [];
   const byKey = new Map();
   let latestTimestampMs = 0;
 
-  for (let i = startIdx; i < records.length; i++) {
+  for (let i = startIdx; i < endIdx; i++) {
     const rec = records[i];
     const ts = rec?.timestamp ? Date.parse(rec.timestamp) : 0;
     if (Number.isFinite(ts) && ts > latestTimestampMs) {
@@ -200,7 +200,7 @@ function collectClaudeAssistantReplies(
  */
 export function parseClaudeTranscriptTail(
   tailText,
-  { sentText = '', minTimestampMs = 0, requireSettled = false } = {}
+  { sentText = '', minTimestampMs = 0, requireSettled = false, allowTimestampFallback = true } = {}
 ) {
   const lines = String(tailText || '').split('\n');
   const records = [];
@@ -258,6 +258,9 @@ export function parseClaudeTranscriptTail(
   // 1. If `minTimestampMs > 0` (live turn), collect all assistant text emitted since `minTimestampMs`.
   // 2. Otherwise (e.g. `!last`), collect the latest assistant text record (verifying `last-prompt` matches if `sentCompact` given).
   if (userIdx === -1) {
+    if (sentCompact && !allowTimestampFallback) {
+      return { foundUserTurn: false, reply: '', latestTimestampMs: 0, settled: false };
+    }
     if (minTimestampMs > 0) {
       const collected = collectClaudeAssistantReplies(records, 0, {
         minTimestampMs,
@@ -306,10 +309,38 @@ export function parseClaudeTranscriptTail(
     return { foundUserTurn: false, reply: '', latestTimestampMs: 0, settled: false };
   }
 
+  // Stop before a subsequent distinct user turn once assistant prose has been seen
+  // (prevents a later peer `<hc from="...">` turn from bleeding into the user's reply).
+  let endIdx = records.length;
+  if (sentCompact) {
+    const prefix = sentCompact.slice(0, Math.min(32, sentCompact.length));
+    let sawProse = false;
+    for (let i = userIdx + 1; i < records.length; i++) {
+      const rec = records[i];
+      if (rec?.type === 'assistant' && !rec.isApiErrorMessage && Boolean(extractAssistantRecordText(rec))) {
+        sawProse = true;
+      } else if (sawProse) {
+        const nextU = extractUserRecordText(rec);
+        if (nextU) {
+          const nextCompact = normalizeForMatch(nextU);
+          const sameAsSent =
+            nextCompact === sentCompact ||
+            (prefix.length >= 8 &&
+              (nextCompact.startsWith(prefix) || sentCompact.startsWith(nextCompact.slice(0, Math.min(32, nextCompact.length)))));
+          if (!sameAsSent) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+    }
+  }
+
   // Collect assistant text messages after `userIdx`, preferring final non-tool-use prose
   const collected = collectClaudeAssistantReplies(records, userIdx + 1, {
     minTimestampMs,
     requireSettled,
+    endIdx,
   });
   return {
     foundUserTurn: true,
@@ -461,11 +492,19 @@ export async function readClaudeTurnReplyWithMeta(
     return { provider: 'claude', reply: '', transcriptPath: null, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
   }
 
-  // Try 512 KiB tail first (fast <3ms); expand up to 16 MiB when a turn reads multiple base64 screenshots
+  // Try 512 KiB tail first (fast <3ms); expand up to 16 MiB when a turn reads large files/screenshots.
+  // Defer fallback matching until after expansion so a later peer `<hc from>` turn never short-circuits expansion.
+  let lastTailText = '';
   for (const windowBytes of [512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024]) {
     try {
       const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
-      const parsed = parseClaudeTranscriptTail(text, { sentText, minTimestampMs, requireSettled });
+      lastTailText = text;
+      const parsed = parseClaudeTranscriptTail(text, {
+        sentText,
+        minTimestampMs,
+        requireSettled,
+        allowTimestampFallback: !sentText,
+      });
       if (parsed.foundUserTurn) {
         return {
           provider: 'claude',
@@ -479,6 +518,24 @@ export async function readClaudeTurnReplyWithMeta(
       if (!truncated) break;
     } catch {
       return { provider: 'claude', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+    }
+  }
+  if (sentText && lastTailText) {
+    const fallback = parseClaudeTranscriptTail(lastTailText, {
+      sentText,
+      minTimestampMs,
+      requireSettled,
+      allowTimestampFallback: true,
+    });
+    if (fallback.foundUserTurn) {
+      return {
+        provider: 'claude',
+        reply: fallback.reply || '',
+        transcriptPath,
+        settled: Boolean(fallback.settled),
+        foundUserTurn: true,
+        latestTimestampMs: Number(fallback.latestTimestampMs) || 0,
+      };
     }
   }
   return { provider: 'claude', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };

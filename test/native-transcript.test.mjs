@@ -535,3 +535,210 @@ test('readAgyTurnReplyWithMeta distinguishes matched mid-tool turn (foundUserTur
   }
 });
 
+test('readAgy/Codex/Claude expand past 512 KiB instead of falling back to a trailing peer <hc from> turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-tail-expand-'));
+  try {
+    const sentPrompt = 'OK，我测试了一下 debug 版本，整理一下两段录屏里的问题和方案。';
+    const bigProposalReply = '两段录屏和语音评论看完了。\n\n第一批（3 项快修）与第二批（原生化重做）：' + '方案细节'.repeat(400);
+    const peerSyncPrompt = '<hc from="t15t backend-chief">防撞核对：两处不动区尾巴请确认零重叠</hc>';
+    const peerSyncReply = '已与 backend-chief 完成防撞核对：100% 零重叠，等你对上面两批方案拍板后再开工。';
+    const minTimestampMs = Date.parse('2026-12-28T01:54:50Z');
+
+    // ~620 KiB of intermediate tool outputs so `sentPrompt` sits beyond the initial 512 KiB tail window
+    const toolChunk = 'x'.repeat(65 * 1024);
+
+    // 1. Antigravity
+    const agyUuid = '77777777-7777-4777-8777-777777777777';
+    const agyLogs = join(dir, 'brain', agyUuid, '.system_generated', 'logs');
+    await mkdir(agyLogs, { recursive: true });
+    const agyLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: '2026-12-28T01:54:57Z',
+        content: `<USER_REQUEST>\n${sentPrompt}\n</USER_REQUEST>`,
+      }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          step_index: 2 + idx,
+          type: 'GENERIC',
+          created_at: '2026-12-28T02:00:55Z',
+          content: `file-${idx}\n${toolChunk}`,
+        })
+      ),
+      JSON.stringify({
+        step_index: 12,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-28T02:02:12Z',
+        content: bigProposalReply,
+      }),
+      JSON.stringify({
+        step_index: 13,
+        type: 'USER_INPUT',
+        created_at: '2026-12-28T02:03:25Z',
+        content: `<USER_REQUEST>\n${peerSyncPrompt}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        step_index: 14,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-28T02:03:43Z',
+        content: peerSyncReply,
+      }),
+    ];
+    const agyFullPath = join(agyLogs, 'transcript_full.jsonl');
+    await writeFile(agyFullPath, agyLines.join('\n') + '\n', 'utf8');
+
+    const agyInfo = {
+      name: 'ux-chief',
+      cwd: '/Volumes/Dev/code/Eva',
+      argv: ['agy', '--resume', agyUuid],
+      status: { app: 'antigravity', state: 'done' },
+      status_ms: Date.parse('2026-12-28T02:03:45Z'),
+    };
+    const agyRes = await readAgyTurnReplyWithMeta(agyInfo, {
+      sentText: sentPrompt,
+      minTimestampMs,
+      brainRoot: join(dir, 'brain'),
+      knownTranscriptPath: agyFullPath,
+      flushRetryMs: 0,
+    });
+    assert.equal(agyRes.foundUserTurn, true);
+    assert.equal(agyRes.settled, true);
+    assert.equal(agyRes.reply, bigProposalReply);
+
+    // 2. Codex
+    const codexUuid = '88888888-8888-4888-8888-888888888888';
+    const codexDir = join(dir, 'codex-sessions', '2026', '12', '28');
+    await mkdir(codexDir, { recursive: true });
+    const codexPath = join(codexDir, `rollout-2026-12-28T01-54-00-${codexUuid}.jsonl`);
+    const codexLines = [
+      JSON.stringify({
+        timestamp: '2026-12-28T01:54:00Z',
+        type: 'session_meta',
+        payload: { id: codexUuid, cwd: '/Volumes/Dev/code/Eva', timestamp: '2026-12-28T01:54:00Z' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-28T01:54:57Z',
+        type: 'event_msg',
+        payload: { type: 'user_message', message: sentPrompt },
+      }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          timestamp: '2026-12-28T02:00:55Z',
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: `out-${idx}\n${toolChunk}` },
+        })
+      ),
+      JSON.stringify({
+        timestamp: '2026-12-28T02:02:12Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: bigProposalReply }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-28T02:03:25Z',
+        type: 'event_msg',
+        payload: { type: 'user_message', message: peerSyncPrompt },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-28T02:03:43Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: peerSyncReply }],
+        },
+      }),
+    ];
+    await writeFile(codexPath, codexLines.join('\n') + '\n', 'utf8');
+
+    const codexInfo = {
+      name: 'codex-chief',
+      cwd: '/Volumes/Dev/code/Eva',
+      argv: ['codex', '--resume', codexUuid],
+      status: { app: 'codex', state: 'done' },
+      status_ms: Date.parse('2026-12-28T02:03:45Z'),
+    };
+    const codexRes = await readCodexTurnReplyWithMeta(codexInfo, {
+      sentText: sentPrompt,
+      minTimestampMs,
+      sessionsRoot: join(dir, 'codex-sessions'),
+      knownTranscriptPath: codexPath,
+      flushRetryMs: 0,
+    });
+    assert.equal(codexRes.foundUserTurn, true);
+    assert.equal(codexRes.settled, true);
+    assert.equal(codexRes.reply, bigProposalReply);
+
+    // 3. Claude Code
+    const claudeUuid = '99999999-9999-4999-8999-999999999999';
+    const claudeProjDir = join(dir, 'claude-projects', '-Volumes-Dev-code-Eva');
+    await mkdir(claudeProjDir, { recursive: true });
+    const claudePath = join(claudeProjDir, `${claudeUuid}.jsonl`);
+    const claudeLines = [
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-28T01:54:57Z',
+        message: { role: 'user', content: sentPrompt },
+      }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-12-28T02:00:55Z',
+          message: { role: 'user', content: [{ type: 'tool_result', content: `res-${idx}\n${toolChunk}` }] },
+        })
+      ),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-28T02:02:12Z',
+        message: {
+          id: 'msg_proposal',
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: bigProposalReply }],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-28T02:03:25Z',
+        message: { role: 'user', content: peerSyncPrompt },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-28T02:03:43Z',
+        message: {
+          id: 'msg_peer',
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: peerSyncReply }],
+        },
+      }),
+    ];
+    await writeFile(claudePath, claudeLines.join('\n') + '\n', 'utf8');
+
+    const claudeInfo = {
+      name: 'claude-chief',
+      cwd: '/Volumes/Dev/code/Eva',
+      argv: ['claude', '--resume', claudeUuid],
+      status: { app: 'claude-code', state: 'done' },
+      status_ms: Date.parse('2026-12-28T02:03:45Z'),
+    };
+    const claudeRes = await readNativeTurnReplyWithMeta(claudeInfo, {
+      sentText: sentPrompt,
+      minTimestampMs,
+      claudeProjectsRoot: join(dir, 'claude-projects'),
+      claudeSessionsRoot: join(dir, 'claude-sessions'),
+    });
+    assert.equal(claudeRes.foundUserTurn, true);
+    assert.equal(claudeRes.settled, true);
+    assert.equal(claudeRes.reply, bigProposalReply);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+

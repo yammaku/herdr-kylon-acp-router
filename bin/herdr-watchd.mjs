@@ -599,6 +599,51 @@ export async function processWatchTicket(
         );
       }
     }
+    // If a subsequent peer/async turn ALREADY completed right after `ticket.sentText` before this
+    // final poll ran, keep the watch ticket open (advancing past `sentText`) so the next tick
+    // delivers that trailing turn cleanly instead of burying it behind the EOF watermark.
+    if (ticket.sentText && !supersededSentTurn && fullReply && resolvedTranscriptPath) {
+      const trailingRes = await readNativeTurnReplyWithMeta(info, {
+        minTimestampMs: ticketMinTs,
+        requireSettled: false,
+        knownTranscriptPath: resolvedTranscriptPath,
+      }).catch(() => ({ reply: '', transcriptPath: null, settled: false, foundUserTurn: false, latestTimestampMs: 0 }));
+      const trailingReply = String(trailingRes.reply || '').trim();
+      const isNewerTrailing =
+        !nativeRes.latestTimestampMs ||
+        !trailingRes.latestTimestampMs ||
+        trailingRes.latestTimestampMs >= nativeRes.latestTimestampMs;
+      const hasDistinctTrailing =
+        Boolean(trailingReply) &&
+        trailingReply !== String(fullReply).trim() &&
+        Boolean(extractDeltaAfterDelivered(trailingReply, fullReply)) &&
+        hashText(trailingReply) !== ticketWm?.lastDeliveredReplyHash &&
+        isNewerTrailing;
+      if (hasDistinctTrailing) {
+        const nextSentAtMs = Math.max(Number(fresh.sentAtMs) || 0, Number(nativeRes.latestTimestampMs) || 0);
+        await watchStore.write(ticket.target, {
+          ...fresh,
+          sentText: '',
+          sentAtMs: nextSentAtMs,
+          lastDeliveredText: fullReply,
+          pendingChunkDelivery: null,
+          nextAttemptAfterMs: 0,
+          consecutiveErrors: 0,
+        });
+        await watermarkStore
+          ?.write(ticket.target, {
+            lastDeliveredReply: fullReply,
+            lastDeliveredReplyHash: hashText(fullReply),
+            transcriptPath: resolvedTranscriptPath,
+            ...(typeof info.created_ms === 'number' ? { transcriptCreatedMs: info.created_ms } : {}),
+          })
+          .catch(() => {});
+        logger(
+          `retained watch ticket for trailing settled turn target=${ticket.target} thread=${ticket.threadRootId || 'inferred'} trailingChars=${trailingReply.length}`
+        );
+        return { action: 'final_delivered_trailing_pending', hadDelta: Boolean(delta) };
+      }
+    }
     const finalTranscriptStat = await statTranscriptFile(resolvedTranscriptPath);
     await watermarkStore
       ?.markDelivered(ticket.target, {

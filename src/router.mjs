@@ -3888,10 +3888,51 @@ async function executeSingleTurn({
     });
 
   const finalTranscript = nativeRes.transcriptPath || knownTranscriptPath;
+  const isErrorTurn = outcome.statusState === 'error' || finalInfo?.status?.state === 'error';
+
+  // If a peer `<hc from>` or async turn ALREADY completed right after `effectivePrompt` before
+  // `forwardToChief` read the transcript, hand that trailing turn off to `herdr-watchd` instead of
+  // stamping the EOF watermark over it.
+  let queuedTrailingTurn = false;
+  if (!isErrorTurn && effectivePrompt && reply && finalTranscript) {
+    const trailingRes = await readNativeTurnReplyWithMeta(finalInfo, {
+      minTimestampMs: turnStartedMs - 5000,
+      requireSettled: false,
+      knownTranscriptPath: finalTranscript,
+    }).catch(() => ({ reply: '', latestTimestampMs: 0 }));
+    const trailingReply = String(trailingRes.reply || '').trim();
+    const isNewerTrailing =
+      !nativeRes.latestTimestampMs ||
+      !trailingRes.latestTimestampMs ||
+      trailingRes.latestTimestampMs >= nativeRes.latestTimestampMs;
+    if (trailingReply && trailingReply !== String(reply).trim() && isNewerTrailing) {
+      const watchTicket = {
+        hcBin: config.hcBin,
+        target: route.target,
+        roomId: ctx?.roomId || '',
+        threadRootId: ctx?.threadRootId || '',
+        beforeText: afterSnap.text || '',
+        beforeStatusMsg: outcome.latestInfo?.status?.msg || '',
+        sentText: '',
+        sentAtMs: Math.max(turnStartedMs, Number(nativeRes.latestTimestampMs) || 0),
+        lastDeliveredText: reply,
+        expectedTurn: outcome.latestInfo?.turn,
+        readHistoryLines: config.readHistoryLines || 200,
+        reason: 'trailing_turn',
+        createdAt: new Date().toISOString(),
+      };
+      await watchStore?.write(route.target, watchTicket);
+      if (typeof spawnWatcher === 'function') {
+        await spawnWatcher(watchTicket).catch(() => {});
+      }
+      queuedTrailingTurn = true;
+    }
+  }
+
   await watermarkStore
     ?.markDelivered(route.target, {
-      turn: outcome.latestInfo?.turn,
-      statusMs: outcome.latestInfo?.status_ms,
+      turn: queuedTrailingTurn ? beforeInfo?.turn : outcome.latestInfo?.turn,
+      statusMs: queuedTrailingTurn ? beforeInfo?.status_ms : outcome.latestInfo?.status_ms,
       screenText: afterSnap.text || '',
       deliveredReply: reply,
       transcriptPath: finalTranscript,
@@ -3905,7 +3946,6 @@ async function executeSingleTurn({
     })
     .catch(() => {});
 
-  const isErrorTurn = outcome.statusState === 'error' || finalInfo?.status?.state === 'error';
   if (isErrorTurn) {
     await feedback?.clearWorking(workingCtx);
   } else {
