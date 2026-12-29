@@ -426,15 +426,37 @@ export function extractDeltaAfterDelivered(fullReply = '', lastDeliveredText = '
   if (exactIdx !== -1) {
     return full.slice(exactIdx + prev.length).trim();
   }
+  if (prev.includes(full)) {
+    return '';
+  }
 
-  // Fallback: match the last non-empty anchor line(s) of `prev` inside `full`
-  const prevLines = prev.split('\n').map((l) => l.trim()).filter((l) => l.length >= 6);
+  // Fallback for clipped scrollback continuations: match the last non-empty anchor line of `prev`
+  // inside `full` ONLY when `full`'s lines up to that anchor actually overlap `prev`.
+  // This prevents two distinct turns that share a closing tagline (e.g. "现在没有要你做的。")
+  // from falsely matching at the last line and swallowing the entire new reply.
+  const prevAllLines = prev.split('\n').map((l) => l.trim()).filter(Boolean);
+  const prevLines = prevAllLines.filter((l) => l.length >= 6);
   const fullLines = full.split('\n');
   if (prevLines.length > 0) {
+    const prevAllLineSet = new Set(prevAllLines);
+    const prevLineSet = new Set(prevLines);
     const anchor = prevLines[prevLines.length - 1];
     for (let i = fullLines.length - 1; i >= 0; i--) {
-      if (fullLines[i].trim() === anchor) {
-        return fullLines.slice(i + 1).join('\n').trim();
+      if (fullLines[i].trim() !== anchor) continue;
+      const prefixAllLines = fullLines
+        .slice(0, i + 1)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const prefixLines = prefixAllLines.filter((l) => l.length >= 6);
+      const suffix = fullLines.slice(i + 1).join('\n').trim();
+      const hasDistinctPrefixLine = prefixAllLines.some((l) => !prevAllLineSet.has(l));
+      if (!suffix && hasDistinctPrefixLine) {
+        continue;
+      }
+      const matchedCount = prefixLines.filter((l) => prevLineSet.has(l)).length;
+      const requiredMatches = prefixLines.length >= 2 && prevLines.length >= 2 ? 2 : 1;
+      if (matchedCount >= requiredMatches && matchedCount / Math.max(1, prefixLines.length) >= 0.5) {
+        return suffix;
       }
     }
   }

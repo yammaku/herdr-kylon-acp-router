@@ -19,7 +19,7 @@ import {
   hasActiveForegroundSpinner,
   isForegroundPromptIdle,
 } from '../src/reply-extractor.mjs';
-import { readNativeTurnReplyWithMeta } from '../src/native-transcript.mjs';
+import { readNativeTurnReplyWithMeta, readNativeTurnsSinceWatermark } from '../src/native-transcript.mjs';
 import { isBareShellSession, captureResumeMeta } from '../src/session-recovery.mjs';
 import {
   isPromptAttachEnabled,
@@ -924,16 +924,27 @@ export async function scanBoundSessionsForAsyncWakeups({
       continue;
     }
 
-    const nativeAsync = await readNativeTurnReplyWithMeta(info, {
+    const nativeBatch = await readNativeTurnsSinceWatermark(info, {
+      afterReply: wm.lastDeliveredReply || '',
+      afterReplyHash: wm.lastDeliveredReplyHash || '',
+      afterTimestampMs: Number(wm.lastDeliveredStatusMs) || 0,
       requireSettled: statusState === 'working',
       knownTranscriptPath: asyncKnownPath,
-    }).catch(() => ({ reply: '', transcriptPath: null, settled: false, latestTimestampMs: 0 }));
+    }).catch(() => ({ turns: [], transcriptPath: null, trailingUnsettled: false, anchorMatched: false }));
+    const hasPendingNativeTurns = Array.isArray(nativeBatch.turns) && nativeBatch.turns.length > 0;
+    const hasMoreNativeTurns = Array.isArray(nativeBatch.turns) && nativeBatch.turns.length > 1;
+    const nativeReplyCandidate = hasPendingNativeTurns ? nativeBatch.turns[0].reply : '';
     const asyncUnsettledWorking =
-      statusState === 'working' && Boolean(nativeAsync.transcriptPath) && !nativeAsync.settled;
+      statusState === 'working' &&
+      Boolean(nativeBatch.transcriptPath) &&
+      !hasPendingNativeTurns &&
+      Boolean(nativeBatch.trailingUnsettled);
     const latestReply =
-      nativeAsync.reply ||
-      (asyncUnsettledWorking ? '' : extractLatestTurnReply(screenText, passiveBlocked ? '' : (info.status?.msg || '')));
-    const asyncTranscriptPath = nativeAsync.transcriptPath || asyncKnownPath;
+      nativeReplyCandidate ||
+      (asyncUnsettledWorking || (Boolean(nativeBatch.transcriptPath) && nativeBatch.anchorMatched)
+        ? ''
+        : extractLatestTurnReply(screenText, passiveBlocked ? '' : (info.status?.msg || '')));
+    const asyncTranscriptPath = nativeBatch.transcriptPath || asyncKnownPath;
     const latestTranscriptStat =
       asyncTranscriptPath === asyncKnownPath && transcriptStat
         ? transcriptStat
@@ -968,7 +979,12 @@ export async function scanBoundSessionsForAsyncWakeups({
       continue;
     }
 
-    const delta = extractDeltaAfterDelivered(latestReply, wm.lastDeliveredReply || '');
+    // When reading a distinct new turn from native JSONL transcript, deliver the full turn text
+    // rather than diffing against the prior turn's closing line; keep delta extraction for TUI fallback.
+    const delta =
+      hasPendingNativeTurns && nativeBatch.anchorMatched
+        ? latestReply
+        : extractDeltaAfterDelivered(latestReply, wm.lastDeliveredReply || '');
     if (!delta) {
       if (statusState !== 'working') {
         await watermarkStore.markDelivered(target, {
@@ -1067,23 +1083,38 @@ export async function scanBoundSessionsForAsyncWakeups({
       });
     }
 
-    const deliveredTranscriptStat = await statTranscriptFile(asyncTranscriptPath);
-    await watermarkStore.markDelivered(target, {
-      turn: info.turn,
-      statusMs: info.status_ms,
-      screenText,
-      deliveredReply: latestReply,
-      transcriptPath: asyncTranscriptPath,
-      transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
-      transcriptMtimeMs: deliveredTranscriptStat?.mtimeMs ?? null,
-      transcriptSize: deliveredTranscriptStat?.size ?? null,
-      resumeMeta: captureResumeMeta({
-        info,
+    if (hasMoreNativeTurns) {
+      // More completed turns are waiting right behind this one: advance the reply anchor now
+      // without stamping EOF turn/statusMs/transcriptSize so the very next tick delivers the next turn in order.
+      await watermarkStore.write(target, {
+        lastDeliveredReply: String(latestReply || '').slice(-4000),
+        lastDeliveredReplyHash: hashText(latestReply),
+        ...(asyncTranscriptPath
+          ? {
+              transcriptPath: asyncTranscriptPath,
+              ...(typeof info.created_ms === 'number' ? { transcriptCreatedMs: info.created_ms } : {}),
+            }
+          : {}),
+      });
+    } else {
+      const deliveredTranscriptStat = await statTranscriptFile(asyncTranscriptPath);
+      await watermarkStore.markDelivered(target, {
+        turn: info.turn,
+        statusMs: info.status_ms,
+        screenText,
+        deliveredReply: latestReply,
         transcriptPath: asyncTranscriptPath,
-        project: (config?.projects || []).find((p) => p?.roomId === route.match?.roomId) || null,
-        existingMeta: wm?.resumeMeta,
-      }),
-    });
+        transcriptCreatedMs: typeof info.created_ms === 'number' ? info.created_ms : null,
+        transcriptMtimeMs: deliveredTranscriptStat?.mtimeMs ?? null,
+        transcriptSize: deliveredTranscriptStat?.size ?? null,
+        resumeMeta: captureResumeMeta({
+          info,
+          transcriptPath: asyncTranscriptPath,
+          project: (config?.projects || []).find((p) => p?.roomId === route.match?.roomId) || null,
+          existingMeta: wm?.resumeMeta,
+        }),
+      });
+    }
     asyncStabilityMap.delete(target);
   }
 

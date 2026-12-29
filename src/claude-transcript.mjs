@@ -1,6 +1,7 @@
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { hashText } from './watermark-store.mjs';
 
 const DEFAULT_CLAUDE_PROJECTS_ROOT = join(homedir(), '.claude', 'projects');
 const DEFAULT_CLAUDE_SESSIONS_ROOT = join(homedir(), '.claude', 'sessions');
@@ -539,6 +540,142 @@ export async function readClaudeTurnReplyWithMeta(
     }
   }
   return { provider: 'claude', reply: '', transcriptPath, settled: false, foundUserTurn: false, latestTimestampMs: 0 };
+}
+
+export function parseClaudeSettledTurnsTail(tailText, { requireSettled = false } = {}) {
+  const lines = String(tailText || '').split('\n');
+  const records = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== '{') continue;
+    if (
+      trimmed.length > 131072 &&
+      !trimmed.includes('"type":"assistant"') &&
+      !trimmed.includes('"queued_command"')
+    ) {
+      continue;
+    }
+    try {
+      records.push(JSON.parse(trimmed));
+    } catch {
+      // Skip malformed partial lines
+    }
+  }
+  if (records.length === 0) return { turns: [], trailingUnsettled: false };
+
+  const boundaries = [];
+  for (let i = 0; i < records.length; i++) {
+    if (extractUserRecordText(records[i])) {
+      boundaries.push(i);
+    }
+  }
+
+  const slices = [];
+  if (boundaries.length === 0) {
+    slices.push([0, records.length]);
+  } else {
+    if (boundaries[0] > 0) slices.push([0, boundaries[0]]);
+    for (let b = 0; b < boundaries.length; b++) {
+      const start = boundaries[b] + 1;
+      const end = b + 1 < boundaries.length ? boundaries[b + 1] : records.length;
+      if (start < end) slices.push([start, end]);
+    }
+  }
+
+  const turns = [];
+  let trailingUnsettled = false;
+  for (let s = 0; s < slices.length; s++) {
+    const [start, end] = slices[s];
+    const isLast = s === slices.length - 1;
+    const collected = collectClaudeAssistantReplies(records, start, {
+      requireSettled: requireSettled && isLast,
+      endIdx: end,
+    });
+    if (isLast && requireSettled && !collected.settled) {
+      trailingUnsettled = true;
+    }
+    if (collected.reply) {
+      turns.push(collected);
+    }
+  }
+  return { turns, trailingUnsettled };
+}
+
+export async function readClaudeTurnsSinceWatermark(
+  info,
+  {
+    afterReply = '',
+    afterReplyHash = '',
+    afterTimestampMs = 0,
+    requireSettled = false,
+    maxCatchupTurns = 5,
+    projectsRoot = DEFAULT_CLAUDE_PROJECTS_ROOT,
+    sessionsRoot = DEFAULT_CLAUDE_SESSIONS_ROOT,
+  } = {}
+) {
+  if (!isClaudeCodeSession(info)) {
+    return { provider: 'claude', turns: [], transcriptPath: null, trailingUnsettled: false, anchorMatched: false };
+  }
+  const transcriptPath = await resolveClaudeTranscriptPath(info, {
+    projectsRoot,
+    sessionsRoot,
+  });
+  if (!transcriptPath) {
+    return { provider: 'claude', turns: [], transcriptPath: null, trailingUnsettled: false, anchorMatched: false };
+  }
+
+  const cleanAfter = String(afterReply || '').trim();
+  const cleanHash = String(afterReplyHash || '').trim();
+  let lastResult = { turns: [], trailingUnsettled: false, anchorMatched: false };
+  for (const windowBytes of [512 * 1024, 2 * 1024 * 1024]) {
+    try {
+      const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
+      const parsed = parseClaudeSettledTurnsTail(text, { requireSettled });
+      const list = parsed.turns.filter((t) => t?.reply);
+      let anchorIdx = -1;
+      if (cleanAfter || cleanHash) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          const r = String(list[i].reply || '').trim();
+          if (
+            (cleanHash && hashText(r) === cleanHash) ||
+            (cleanAfter && (r === cleanAfter || r.endsWith(cleanAfter)))
+          ) {
+            anchorIdx = i;
+            break;
+          }
+        }
+      }
+      let selectedTurns = [];
+      const anchorMatched = anchorIdx !== -1;
+      if (anchorMatched) {
+        const pending = list.slice(anchorIdx + 1);
+        selectedTurns = pending.length > maxCatchupTurns ? pending.slice(-maxCatchupTurns) : pending;
+      } else if (afterTimestampMs > 0) {
+        const newer = list.filter((t) => Number(t.latestTimestampMs) > afterTimestampMs + 1000);
+        selectedTurns = newer.length > 0 ? newer.slice(-maxCatchupTurns) : list.slice(-1);
+      } else {
+        selectedTurns = list.slice(-1);
+      }
+      lastResult = {
+        turns: selectedTurns,
+        trailingUnsettled: parsed.trailingUnsettled,
+        anchorMatched,
+      };
+      if (anchorMatched || !truncated || (!cleanAfter && !cleanHash)) {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  return {
+    provider: 'claude',
+    transcriptPath,
+    turns: lastResult.turns,
+    trailingUnsettled: lastResult.trailingUnsettled,
+    anchorMatched: lastResult.anchorMatched,
+  };
 }
 
 /**

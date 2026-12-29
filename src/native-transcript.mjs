@@ -1,7 +1,8 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readClaudeTurnReplyWithMeta } from './claude-transcript.mjs';
+import { readClaudeTurnReplyWithMeta, readClaudeTurnsSinceWatermark } from './claude-transcript.mjs';
+import { hashText } from './watermark-store.mjs';
 import {
   detectProviderFromInfo,
   extractAgySessionId,
@@ -1088,6 +1089,230 @@ export async function readNativeTurnReplyWithMeta(info, options = {}) {
   }
 
   return { provider, reply: '', transcriptPath: null, settled: false, foundUserTurn: false };
+}
+
+export function selectTurnsAfterWatermark(
+  turns,
+  { afterReply = '', afterReplyHash = '', afterTimestampMs = 0, maxCatchupTurns = 5 } = {}
+) {
+  const list = Array.isArray(turns) ? turns.filter((t) => t?.reply) : [];
+  if (list.length === 0) return { turns: [], anchorMatched: false };
+
+  const cleanAfter = String(afterReply || '').trim();
+  const cleanHash = String(afterReplyHash || '').trim();
+  if (cleanAfter || cleanHash) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const r = String(list[i].reply || '').trim();
+      if (
+        (cleanHash && hashText(r) === cleanHash) ||
+        (cleanAfter && (r === cleanAfter || r.endsWith(cleanAfter)))
+      ) {
+        const pending = list.slice(i + 1);
+        return {
+          turns: pending.length > maxCatchupTurns ? pending.slice(-maxCatchupTurns) : pending,
+          anchorMatched: true,
+        };
+      }
+    }
+  }
+
+  if (afterTimestampMs > 0) {
+    const newer = list.filter((t) => Number(t.latestTimestampMs) > afterTimestampMs + 1000);
+    if (newer.length > 0) {
+      return {
+        turns: newer.length > maxCatchupTurns ? newer.slice(-maxCatchupTurns) : newer,
+        anchorMatched: false,
+      };
+    }
+  }
+
+  return { turns: [list[list.length - 1]], anchorMatched: false };
+}
+
+/**
+ * Extract all completed (or settled when `requireSettled=true`) Antigravity turn replies in
+ * chronological order from a transcript tail so back-to-back unsolicited turns are never skipped.
+ */
+export function parseAgySettledTurnsTail(tailText, { requireSettled = false } = {}) {
+  const records = parseAgyRecords(tailText);
+  if (records.length === 0) return { turns: [], trailingUnsettled: false };
+
+  const boundaries = [];
+  for (let i = 0; i < records.length; i++) {
+    const t = records[i]?.type;
+    if (t === 'USER_INPUT' || t === 'SYSTEM_MESSAGE') {
+      boundaries.push(i);
+    }
+  }
+
+  const slices = [];
+  if (boundaries.length === 0) {
+    slices.push([0, records.length]);
+  } else {
+    if (boundaries[0] > 0) slices.push([0, boundaries[0]]);
+    for (let b = 0; b < boundaries.length; b++) {
+      const start = boundaries[b] + 1;
+      const end = b + 1 < boundaries.length ? boundaries[b + 1] : records.length;
+      if (start < end) slices.push([start, end]);
+    }
+  }
+
+  const turns = [];
+  let trailingUnsettled = false;
+  for (let s = 0; s < slices.length; s++) {
+    const [start, end] = slices[s];
+    const isLast = s === slices.length - 1;
+    const collected = collectAgyReplySlice(records, start, end, {
+      requireSettled: requireSettled && isLast,
+    });
+    if (isLast && requireSettled && !collected.settled) {
+      trailingUnsettled = true;
+    }
+    if (collected.reply) {
+      turns.push(collected);
+    }
+  }
+  return { turns, trailingUnsettled };
+}
+
+export function parseCodexSettledTurnsTail(tailText, { requireSettled = false } = {}) {
+  const records = parseCodexRecords(tailText);
+  if (records.length === 0) return { turns: [], trailingUnsettled: false };
+
+  const boundaries = [];
+  let prevUserCompact = '';
+  for (let i = 0; i < records.length; i++) {
+    const uText = getCodexUserText(records[i]);
+    if (!uText) continue;
+    const compact = normalizeForMatch(uText);
+    // Merge paired duplicate user record immediately following (response_item + event_msg)
+    if (boundaries.length > 0 && i === boundaries[boundaries.length - 1] + 1 && compact === prevUserCompact) {
+      boundaries[boundaries.length - 1] = i;
+      continue;
+    }
+    boundaries.push(i);
+    prevUserCompact = compact;
+  }
+
+  const slices = [];
+  if (boundaries.length === 0) {
+    slices.push([0, records.length]);
+  } else {
+    if (boundaries[0] > 0) slices.push([0, boundaries[0]]);
+    for (let b = 0; b < boundaries.length; b++) {
+      const start = boundaries[b] + 1;
+      const end = b + 1 < boundaries.length ? boundaries[b + 1] : records.length;
+      if (start < end) slices.push([start, end]);
+    }
+  }
+
+  const turns = [];
+  let trailingUnsettled = false;
+  for (let s = 0; s < slices.length; s++) {
+    const [start, end] = slices[s];
+    const isLast = s === slices.length - 1;
+    const collected = collectCodexReplySlice(records, start, end, {
+      requireSettled: requireSettled && isLast,
+    });
+    if (isLast && requireSettled && !collected.settled) {
+      trailingUnsettled = true;
+    }
+    if (collected.reply) {
+      turns.push(collected);
+    }
+  }
+  return { turns, trailingUnsettled };
+}
+
+/**
+ * Return all undelivered native turn replies after the given watermark across Antigravity,
+ * Codex, and Claude Code so rapid back-to-back async wakeups are delivered in order without drops.
+ */
+export async function readNativeTurnsSinceWatermark(
+  info,
+  {
+    afterReply = '',
+    afterReplyHash = '',
+    afterTimestampMs = 0,
+    requireSettled = false,
+    knownTranscriptPath = '',
+    maxCatchupTurns = 5,
+    agyBrainRoot,
+    codexSessionsRoot,
+    claudeProjectsRoot,
+    claudeSessionsRoot,
+  } = {}
+) {
+  const provider = detectProviderFromInfo(info);
+
+  if (provider === 'claude') {
+    return readClaudeTurnsSinceWatermark(info, {
+      afterReply,
+      afterReplyHash,
+      afterTimestampMs,
+      requireSettled,
+      maxCatchupTurns,
+      ...(claudeProjectsRoot ? { projectsRoot: claudeProjectsRoot } : {}),
+      ...(claudeSessionsRoot ? { sessionsRoot: claudeSessionsRoot } : {}),
+    }).catch(() => ({
+      provider: 'claude',
+      turns: [],
+      transcriptPath: null,
+      trailingUnsettled: false,
+      anchorMatched: false,
+    }));
+  }
+
+  if (provider !== 'agy' && provider !== 'codex') {
+    return { provider, turns: [], transcriptPath: null, trailingUnsettled: false, anchorMatched: false };
+  }
+
+  const transcriptPath =
+    provider === 'agy'
+      ? await resolveAgyTranscriptPathForTurn(info, {
+          ...(agyBrainRoot ? { brainRoot: agyBrainRoot } : {}),
+          knownTranscriptPath,
+        })
+      : await resolveCodexTranscriptPathForTurn(info, {
+          ...(codexSessionsRoot ? { sessionsRoot: codexSessionsRoot } : {}),
+          knownTranscriptPath,
+        });
+  if (!transcriptPath) {
+    return { provider, turns: [], transcriptPath: null, trailingUnsettled: false, anchorMatched: false };
+  }
+
+  const parser = provider === 'agy' ? parseAgySettledTurnsTail : parseCodexSettledTurnsTail;
+  let lastResult = { turns: [], trailingUnsettled: false, anchorMatched: false };
+  for (const windowBytes of [512 * 1024, 2 * 1024 * 1024]) {
+    try {
+      const { text, truncated } = await readTailBytes(transcriptPath, windowBytes);
+      const parsed = parser(text, { requireSettled });
+      const selected = selectTurnsAfterWatermark(parsed.turns, {
+        afterReply,
+        afterReplyHash,
+        afterTimestampMs,
+        maxCatchupTurns,
+      });
+      lastResult = {
+        turns: selected.turns,
+        trailingUnsettled: parsed.trailingUnsettled,
+        anchorMatched: selected.anchorMatched,
+      };
+      if (selected.anchorMatched || !truncated || (!afterReply && !afterReplyHash)) {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  return {
+    provider,
+    transcriptPath,
+    turns: lastResult.turns,
+    trailingUnsettled: lastResult.trailingUnsettled,
+    anchorMatched: lastResult.anchorMatched,
+  };
 }
 
 export async function readNativeTurnReply(info, options = {}) {

@@ -4122,3 +4122,103 @@ test('processWatchTicket delivers >512 KiB human reply first and then delivers b
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('scanBoundSessionsForAsyncWakeups delivers replies sharing a closing tagline and sequentially drains 3 back-to-back turns without skipping', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-watchd-burst-'));
+  try {
+    const transcriptPath = join(dir, 'transcript_full.jsonl');
+    const turn0 = '发版前加固小单已全绿落盘主干。\n\n现在没有要你做的。';
+    const turn1 = '第四刀第四片已在本地完成写码并拉起双审。\n\n现在没有要你做的。';
+    const turn2 = '我已接手 #2705（FB-R626E4），完整根因、方案与 3 个待你拍板的点如下：1A / 1B。';
+    const turn3 = '（异步小同步：两路并行复审已全部收齐，以上 #2705 的 3 个拍板项等你随时回复。）';
+
+    await writeFile(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: '2026-12-29T02:00:00Z', content: '<USER_REQUEST>\nu0\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:01:01Z', content: turn0 }),
+        JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: '2026-12-29T02:16:18Z', content: '<USER_REQUEST>\nu1\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:17:33Z', content: turn1 }),
+        JSON.stringify({ step_index: 5, type: 'USER_INPUT', created_at: '2026-12-29T02:26:56Z', content: '<USER_REQUEST>\n#2705\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 6, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:27:40Z', content: turn2 }),
+        JSON.stringify({ step_index: 7, type: 'USER_INPUT', created_at: '2026-12-29T02:28:53Z', content: '<USER_REQUEST>\n<hc from="t1x7">review2</hc>\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 8, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:29:32Z', content: turn3 }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const watermarkStore = createWatermarkStore(join(dir, 'watermarks'));
+    await watermarkStore.markDelivered('creative-chief-2', {
+      turn: 215,
+      statusMs: Date.parse('2026-12-29T02:01:05Z'),
+      deliveredReply: turn0,
+      transcriptPath,
+      transcriptCreatedMs: 1798426698464,
+    });
+
+    const config = {
+      hcBin: 'mock-hc',
+      readHistoryLines: 200,
+      projects: [{ roomId: 'room_loaf', roomName: 'loaf-coding', repoPath: '/Volumes/Dev/code/Eva' }],
+      routes: [
+        {
+          target: 'creative-chief-2',
+          match: { roomId: 'room_loaf', threadRootId: 'thr_c2' },
+        },
+      ],
+    };
+
+    const delivered = [];
+    const mockHc = {
+      async get() {
+        return {
+          address: 't1tq',
+          name: 'creative-chief-2',
+          state: 'live',
+          turn: 219,
+          created_ms: 1798426698464,
+          status: { app: 'antigravity', state: 'done', msg: turn3 },
+          status_ms: Date.parse('2026-12-29T02:29:35Z'),
+          cwd: '/Volumes/Dev/wt/rv-one-rule',
+        };
+      },
+      async read() {
+        return { text: `${turn3}\n> \n? for shortcuts` };
+      },
+    };
+    const asyncStabilityMap = new Map();
+    const runScan = () =>
+      scanBoundSessionsForAsyncWakeups({
+        config,
+        watermarkStore,
+        asyncStabilityMap,
+        hcClientFactory: () => mockHc,
+        notifyRunner: async (args) => {
+          delivered.push(args[1]);
+          return { ok: true };
+        },
+        richDeliverer: async (opts) => {
+          delivered.push(opts.text);
+          return { delivered: true, eventId: `ev_${delivered.length}` };
+        },
+        logger: () => {},
+      });
+
+    // Tick 1 -> delivers turn1 (even though it shares the same "现在没有要你做的。" closing line as turn0!)
+    const s1 = await runScan();
+    assert.equal(s1[0].action, 'async_delivered');
+    // Tick 2 -> delivers turn2 (#2705 full proposal!)
+    const s2 = await runScan();
+    assert.equal(s2[0].action, 'async_delivered');
+    // Tick 3 -> delivers turn3 (subagent sync) and stamps final EOF watermark
+    const s3 = await runScan();
+    assert.equal(s3[0].action, 'async_delivered');
+    // Tick 4 -> nothing left to deliver, zero duplicates
+    const s4 = await runScan();
+    assert.deepEqual(s4, []);
+
+    assert.deepEqual(delivered, [turn1, turn2, turn3]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

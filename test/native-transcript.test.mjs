@@ -9,9 +9,11 @@ import {
   readAgyTurnReplyWithMeta,
   readCodexTurnReplyWithMeta,
   readNativeTurnReplyWithMeta,
+  readNativeTurnsSinceWatermark,
 } from '../src/native-transcript.mjs';
 import { parseClaudeTranscriptTail } from '../src/claude-transcript.mjs';
-import { createWatermarkStore, getKnownTranscriptPath } from '../src/watermark-store.mjs';
+import { extractDeltaAfterDelivered } from '../src/reply-extractor.mjs';
+import { createWatermarkStore, getKnownTranscriptPath, hashText } from '../src/watermark-store.mjs';
 
 test('parseAgyTranscriptTail handles sentText turns, tool narration filtering, peer USER_INPUT isolation, and SYSTEM_MESSAGE wakeups', () => {
   const lines = [
@@ -737,6 +739,108 @@ test('readAgy/Codex/Claude expand past 512 KiB instead of falling back to a trai
     assert.equal(claudeRes.foundUserTurn, true);
     assert.equal(claudeRes.settled, true);
     assert.equal(claudeRes.reply, bigProposalReply);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractDeltaAfterDelivered never swallows distinct replies sharing a closing tagline and readNativeTurnsSinceWatermark catches all back-to-back turns across agy/codex/claude', async () => {
+  // 1. Regression for the "现在没有要你做的。" black hole:
+  const prevReply = '上一波已经通过大门并合进主干，收尾清理完毕。\n\n现在没有要你做的。';
+  const nextReply = '写线进展非常顺利：六千八百多项核心单测已全绿，正排队等大门。\n\n现在没有要你做的。';
+  assert.equal(extractDeltaAfterDelivered(nextReply, prevReply), nextReply);
+  assert.equal(extractDeltaAfterDelivered('短句\n现在没有要你做的。', prevReply), '短句\n现在没有要你做的。');
+  // Genuine scrollback continuation & clipped suffix still dedupe cleanly:
+  assert.equal(
+    extractDeltaAfterDelivered('Step 2: running build\nBuild succeeded cleanly.\nStep 3: all 88 tests passed.', 'Step 1: reading files\nStep 2: running build\nBuild succeeded cleanly.'),
+    'Step 3: all 88 tests passed.'
+  );
+  assert.equal(
+    extractDeltaAfterDelivered('Step 2: running build\nBuild succeeded cleanly.', 'Step 1: reading files\nStep 2: running build\nBuild succeeded cleanly.'),
+    ''
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), 'herdr-multi-turn-catchup-'));
+  try {
+    const t0 = '第四刀第四片已在本地完成写码并拉起双审。\n\n现在没有要你做的。';
+    const t1 = '我已接手 #2705，完整根因、方案与 3 个待你拍板的点如下。';
+    const t2 = '（异步小同步：首路复审已回报；以上 #2705 拍板项等你方便回复。）';
+    const t3 = '（异步小同步：两路并行复审已收齐并交回写手；以上 #2705 拍板项等你随时回复。）';
+
+    // Antigravity
+    const agyUuid = 'abababab-1111-4111-8111-111111111111';
+    const agyLogs = join(dir, 'brain', agyUuid, '.system_generated', 'logs');
+    await mkdir(agyLogs, { recursive: true });
+    const agyPath = join(agyLogs, 'transcript_full.jsonl');
+    await writeFile(
+      agyPath,
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-29T02:16:18Z', content: '<USER_REQUEST>\npeer0\n</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:17:33Z', content: t0 }),
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-29T02:26:56Z', content: '<USER_REQUEST>\n#2705\n</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:27:40Z', content: t1 }),
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-29T02:28:30Z', content: '<USER_REQUEST>\n<hc from="t1v6">review1</hc>\n</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:28:45Z', content: t2 }),
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-29T02:28:53Z', content: '<USER_REQUEST>\n<hc from="t1x7">review2</hc>\n</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-29T02:29:32Z', content: t3 }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const agyBatch = await readNativeTurnsSinceWatermark(
+      { cwd: '/Volumes/Dev/wt/rv-one-rule', argv: ['agy', '--resume', agyUuid], status: { app: 'antigravity', state: 'done' } },
+      { afterReply: t0, afterReplyHash: hashText(t0), knownTranscriptPath: agyPath, agyBrainRoot: join(dir, 'brain') }
+    );
+    assert.equal(agyBatch.anchorMatched, true);
+    assert.deepEqual(agyBatch.turns.map((x) => x.reply), [t1, t2, t3]);
+
+    // Codex
+    const codexUuid = 'cdcdcdcd-2222-4222-8222-222222222222';
+    const codexDir = join(dir, 'codex', '2026', '12', '29');
+    await mkdir(codexDir, { recursive: true });
+    const codexPath = join(codexDir, `rollout-2026-12-29T02-00-00-${codexUuid}.jsonl`);
+    await writeFile(
+      codexPath,
+      [
+        JSON.stringify({ timestamp: '2026-12-29T02:00:00Z', type: 'session_meta', payload: { id: codexUuid, cwd: '/tmp/repo' } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:16:18Z', type: 'event_msg', payload: { type: 'user_message', message: 'peer0' } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:17:33Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: t0 }] } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:26:56Z', type: 'event_msg', payload: { type: 'user_message', message: '#2705' } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:27:40Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: t1 }] } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:28:53Z', type: 'event_msg', payload: { type: 'user_message', message: 'review2' } }),
+        JSON.stringify({ timestamp: '2026-12-29T02:29:32Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: t3 }] } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const codexBatch = await readNativeTurnsSinceWatermark(
+      { cwd: '/tmp/repo', argv: ['codex', '--resume', codexUuid], status: { app: 'codex', state: 'done' } },
+      { afterReply: t0, afterReplyHash: hashText(t0), knownTranscriptPath: codexPath, codexSessionsRoot: join(dir, 'codex') }
+    );
+    assert.equal(codexBatch.anchorMatched, true);
+    assert.deepEqual(codexBatch.turns.map((x) => x.reply), [t1, t3]);
+
+    // Claude Code
+    const claudeUuid = 'efefefef-3333-4333-8333-333333333333';
+    const claudeDir = join(dir, 'claude', '-tmp-repo');
+    await mkdir(claudeDir, { recursive: true });
+    const claudePath = join(claudeDir, `${claudeUuid}.jsonl`);
+    await writeFile(
+      claudePath,
+      [
+        JSON.stringify({ type: 'user', timestamp: '2026-12-29T02:16:18Z', message: { role: 'user', content: 'peer0' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-12-29T02:17:33Z', message: { id: 'm0', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: t0 }] } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-12-29T02:26:56Z', message: { role: 'user', content: '#2705' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-12-29T02:27:40Z', message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: t1 }] } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-12-29T02:28:53Z', message: { role: 'user', content: 'review2' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-12-29T02:29:32Z', message: { id: 'm3', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: t3 }] } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const claudeBatch = await readNativeTurnsSinceWatermark(
+      { cwd: '/tmp/repo', argv: ['claude', '--resume', claudeUuid], status: { app: 'claude-code', state: 'done' } },
+      { afterReply: t0, afterReplyHash: hashText(t0), claudeProjectsRoot: join(dir, 'claude'), claudeSessionsRoot: join(dir, 'claude-sessions') }
+    );
+    assert.equal(claudeBatch.anchorMatched, true);
+    assert.deepEqual(claudeBatch.turns.map((x) => x.reply), [t1, t3]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
