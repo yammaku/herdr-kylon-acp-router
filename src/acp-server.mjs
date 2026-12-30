@@ -13,6 +13,7 @@ import { createAsyncDeliveryStore, tryHandleVerifiedAsyncDelivery } from './asyn
 import { createWatermarkStore } from './watermark-store.mjs';
 import { needsRestartRecovery, attemptRestartRecovery } from './session-recovery.mjs';
 import { handleBlockedCardInteraction } from './blocked-dialog.mjs';
+import { handleMediaRewindCardInteraction } from './media-400-recovery.mjs';
 import {
   extractAttachmentDirectives,
   uploadAndAttachFiles,
@@ -449,6 +450,19 @@ export function createAcpServer({
         });
         if (blockedCardReply !== null) {
           const out = config.tagReplies && route ? formatTaggedReply(blockedCardReply, route) : blockedCardReply;
+          emitAgentMessage(sessionId, out);
+          sendResult(id, { stopReason: 'end_turn' });
+          return;
+        }
+
+        // Handle 1-tap media-400 `/rewind` recovery card submissions
+        const mediaRewindReply = await handleMediaRewindCardInteraction(cleanUserText, {
+          route,
+          hc,
+          watermarkStore: createWatermarkStore(),
+        });
+        if (mediaRewindReply !== null) {
+          const out = config.tagReplies && route ? formatTaggedReply(mediaRewindReply, route) : mediaRewindReply;
           emitAgentMessage(sessionId, out);
           sendResult(id, { stopReason: 'end_turn' });
           return;

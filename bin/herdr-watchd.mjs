@@ -31,6 +31,11 @@ import { extractAttachmentDirectives } from '../src/attachments.mjs';
 import { inspectLocalFileLinks, downgradeLocalFileLinks } from '../src/local-file-links.mjs';
 import { createAsyncDeliveryStore } from '../src/async-delivery.mjs';
 import { buildBlockedDialogPayload, isPassiveBlockedStatus } from '../src/blocked-dialog.mjs';
+import {
+  isMedia400ErrorText,
+  recordMedia400Observation,
+  buildMediaRewindCardPayload,
+} from '../src/media-400-recovery.mjs';
 import { runChiefNotify, resolveWebhookEntry, DEFAULT_WEBHOOKS_PATH } from './chief-notify.mjs';
 import { runChiefThread } from './chief-thread.mjs';
 
@@ -870,6 +875,72 @@ export async function scanBoundSessionsForAsyncWakeups({
         }
         asyncStabilityMap.delete(target);
         continue;
+      }
+    }
+
+    // Proactive media-400 poisoning detection: if the same session hits consecutive
+    // INVALID_ARGUMENT (400) media errors, push a 1-tap `/rewind` card once.
+    if (statusState === 'error') {
+      const errStatusMs = Number(info.status_ms) || 0;
+      const errMsg = String(info.status?.msg || '');
+      let errScreen = '';
+      if (!isMedia400ErrorText(errMsg)) {
+        try {
+          const errSnap = await hc.read(target, 30);
+          errScreen = errSnap?.text || '';
+        } catch {
+          errScreen = '';
+        }
+      }
+      const isMedia400 = isMedia400ErrorText(`${errMsg}\n${errScreen}`);
+      const obs = recordMedia400Observation(wm.media400State, {
+        isError: true,
+        isMedia400,
+        statusMs: errStatusMs,
+        turn: info.turn,
+        errorSnippet: errMsg || errScreen.split('\n').filter(Boolean).slice(-2).join(' '),
+      });
+      if (obs.changed) {
+        await watermarkStore.write(target, { media400State: obs.nextState });
+      }
+      if (obs.shouldAlert) {
+        const payload = buildMediaRewindCardPayload({
+          target,
+          info,
+          consecutiveCount: obs.nextState.consecutiveCount,
+          errorSnippet: obs.nextState.lastErrorSnippet,
+        });
+        const formatted = {
+          coreText: payload.text,
+          text: payload.text,
+          hasCard: true,
+          attachmentCount: 0,
+          hasRichPayload: true,
+          paths: [],
+          htmlItems: [],
+          cardSpecs: [payload.cardSpec],
+          cardFilePaths: [],
+        };
+        const delivery = await deliverUpdate({
+          formatted,
+          target,
+          roomId: route.match.roomId || '',
+          threadRootId: route.match.threadRootId,
+          title: '媒体 400 连续报错 · 建议回退',
+          urgent: true,
+          notifyRunner,
+          richDeliverer,
+          logger,
+        });
+        logger(
+          `pushed media-400 rewind card target=${target} count=${obs.nextState.consecutiveCount} mode=${delivery.mode} thread=${route.match.threadRootId}`
+        );
+        results.push({ target, action: 'media_400_rewind_notified', mode: delivery.mode });
+      }
+    } else if ((statusState === 'done' || statusState === 'idle') && wm.media400State?.consecutiveCount > 0) {
+      const resetObs = recordMedia400Observation(wm.media400State, { isError: false });
+      if (resetObs.changed) {
+        await watermarkStore.write(target, { media400State: resetObs.nextState });
       }
     }
 

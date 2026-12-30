@@ -30,6 +30,11 @@ import {
 import { formatThreadLink } from './kylon-threads.mjs';
 import { buildBlockedDialogPayload, isPassiveBlockedStatus } from './blocked-dialog.mjs';
 import {
+  isMedia400ErrorText,
+  recordMedia400Observation,
+  buildMediaRewindCardPayload,
+} from './media-400-recovery.mjs';
+import {
   detectProviderFromInfo,
   buildContextHandoffPack,
   formatLazyHandoffPrompt,
@@ -4018,14 +4023,31 @@ async function executeSingleTurn({
     (isErrorTurn
       ? `\`${route.target}\` 本轮执行报错（${finalInfo?.status?.msg || 'error'}），可发 \`!screen\` 查看完整终端输出。`
       : `\`${route.target}\` 已完成处理（turn ${outcome.latestInfo?.turn ?? '?'}），可发 \`!screen\` 查看完整终端输出。`);
-  if (
+  const media400Hit =
     isErrorTurn &&
     !nativeRes.reply &&
-    /INVALID_ARGUMENT\s*\(code 400\)|file or media data is empty, corrupted, or malformed/i.test(
-      `${outText}\n${finalInfo?.status?.msg || ''}`
-    )
-  ) {
+    isMedia400ErrorText(`${outText}\n${finalInfo?.status?.msg || ''}`);
+  if (media400Hit) {
     outText += '\n\n（会话上下文可能混入了损坏或异常的媒体文件，可回滚清理该轮次或发 `!switch` 切新会话恢复。）';
+  }
+  const liveMediaObs = recordMedia400Observation(cachedWm?.media400State, {
+    isError: isErrorTurn,
+    isMedia400: media400Hit,
+    statusMs: finalInfo?.status_ms,
+    turn: finalInfo?.turn,
+    errorSnippet: finalInfo?.status?.msg || outText,
+  });
+  if (liveMediaObs.changed && typeof watermarkStore?.write === 'function') {
+    await watermarkStore.write(route.target, { media400State: liveMediaObs.nextState }).catch(() => {});
+  }
+  if (liveMediaObs.shouldAlert) {
+    const rewindPayload = buildMediaRewindCardPayload({
+      target: route.target,
+      info: finalInfo,
+      consecutiveCount: liveMediaObs.nextState.consecutiveCount,
+      errorSnippet: liveMediaObs.nextState.lastErrorSnippet,
+    });
+    extraCards.push(rewindPayload.cardSpec);
   }
 
   return {
